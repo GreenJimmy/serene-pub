@@ -59,7 +59,9 @@ jobs:
             - uses: docker/build-push-action@v6
               with:
                   context: .
-                  platforms: linux/amd64,linux/arm64
+                  # amd64 only: batserver is x86, and arm64 under QEMU crashes
+                  # PGlite during the 0.6.0-pr-9 build. Add linux/arm64 back if needed.
+                  platforms: linux/amd64
                   push: true
                   tags: ${{ steps.meta.outputs.tags }}
                   labels: ${{ steps.meta.outputs.labels }}
