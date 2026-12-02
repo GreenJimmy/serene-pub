@@ -34,6 +34,7 @@
 	import { frameInvokeVerdict } from "$lib/client/components/frames/frameActivation"
 	import { frameStateKey } from "$lib/client/components/frames/framePort"
 	import { frameVersionOf } from "$lib/client/components/frames/frameOwner"
+	import { playlistForwards } from "./audioPlaylist"
 	import { createGuardedReceiver, interactionAfter, shouldForward, summarize, TIMEUPDATE_MIN_MS } from "./receiverPolicy"
 	import { followFragmentLink } from "./fragmentLinks"
 	import {
@@ -218,6 +219,8 @@
 				? { allowed: true }
 				: frameInvokeVerdict(action, { lastInteractionAt }, Date.now()),
 		trusted: coreTrusted,
+		// The remote's worker runs the SDK's `componentWire`, which receives `{ t: "message" }`.
+		peerTakesOneMessage: true,
 		// A plugin's write request (D4) needs a person's press in this box, as
 		// a message-changing invoke does: the last trusted event, still current.
 		personBehind: () => personPressCurrent(lastInteractionAt, Date.now()),
@@ -276,6 +279,9 @@
 			fnFor: (handle, event) => {
 				const send = (seen?: Event) => {
 					const e = seen ?? currentEvent(event)
+					// A move between a playlist's files is the page's, not the worker's.
+					// A kept `timeupdate` is judged by the element as it is at send time.
+					if (e?.target instanceof HTMLAudioElement && !playlistForwards(e.target, event)) return
 					lastInteractionAt = interactionAfter(event, e, lastInteractionAt, Date.now())
 					postToWorker(worker, {
 						k: "fn",

@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest"
-import { generatingOf, lorebookFixedOf, rewindOf, sessionBookOf, storyClockKeyOf } from "./derive"
+import {
+	generatingOf,
+	lorebookFixedOf,
+	rewindOf,
+	runningRoutineNamesOf,
+	sessionBookOf,
+	storyClockKeyOf
+} from "./derive"
 
 describe("sessionBookOf", () => {
 	it("prefers the attached book, falls back to the own book, else null", () => {
@@ -18,6 +25,20 @@ describe("rewindOf", () => {
 	it("returns a state when the record serves one", () => {
 		const state = rewindOf({ id: 1, rewind: { back: null, forward: "none", ahead: 0 } } as any, [])
 		expect(state === null).toBe(false)
+	})
+	it("passes the composer's channel: Back reads that story channel's state", () => {
+		const record = {
+			id: 1,
+			rewind: {
+				back: null,
+				forward: "none",
+				ahead: 0,
+				channels: { side: { back: "There is nothing to go back to yet." } }
+			}
+		} as any
+		expect(rewindOf(record, [], "side")?.back).toBe("There is nothing to go back to yet.")
+		expect(rewindOf(record, [])?.back).toBeNull()
+		expect(rewindOf(record, [], "main")?.back).toBeNull()
 	})
 })
 
@@ -66,5 +87,22 @@ describe("storyClockKeyOf", () => {
 			month: 2,
 			day: null
 		})
+	})
+})
+
+describe("runningRoutineNamesOf", () => {
+	const rec = (kind: string, routine?: { name: string }, lineBound?: true) =>
+		({ sessionId: 1, runId: "r", kind, status: "x", routine, lineBound }) as any
+	it("keeps only named routine records, in order", () => {
+		expect(
+			runningRoutineNamesOf([
+				rec("routine", { name: "B, one" }),
+				rec("reply", { name: "no" }),
+				rec("action"),
+				rec("routine"),
+				rec("reply", undefined, true),
+				rec("routine", { name: "A" })
+			])
+		).toEqual(["B, one", "A"])
 	})
 })

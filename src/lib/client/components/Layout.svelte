@@ -16,8 +16,10 @@
 	import { fly, fade } from "svelte/transition"
 	import { MOTION, motionDuration } from "$lib/client/utils/motion"
 	import { onMount, setContext, onDestroy, untrack, tick } from "svelte"
-	import AdminView from "$lib/client/admin/AdminView.svelte"
+	import LoadingState from "$lib/client/components/LoadingState.svelte"
 	import { adminRouter } from "$lib/client/admin/adminRouter.svelte"
+	import { errorToastTitle } from "$lib/client/shell/errorToastTitle"
+	import { restoredShellState } from "$lib/client/shell/shellRestore"
 	import { helpRouter } from "$lib/client/shell/helpRouter.svelte"
 	import {
 		isPlainClick,
@@ -25,20 +27,7 @@
 		viewLinkFor
 	} from "$lib/client/shell/viewLinks"
 	import { applyMessagesDigest } from "$lib/client/shell/openHref"
-	import { getDocMeta } from "$lib/shared/utils/docsIndex"
-	import ConnectionsSidebar from "./sidebars/ConnectionsSidebar.svelte"
-	import ModelsSidebar from "./sidebars/ModelsSidebar.svelte"
-	import LoadoutsSidebar from "./sidebars/LoadoutsSidebar.svelte"
-	import SamplingSidebar from "./sidebars/SamplingSidebar.svelte"
-	import LorebooksSidebar from "./sidebars/LorebooksSidebar.svelte"
-	import CharactersSidebar from "./sidebars/CharactersSidebar.svelte"
-	import SessionsSidebar from "./sidebars/SessionsSidebar.svelte"
-	import AppsSidebar from "./sidebars/AppsSidebar.svelte"
-	import TagsSidebar from "./sidebars/TagsSidebar.svelte"
-	import UsersSidebar from "./sidebars/UsersSidebar.svelte"
-	import HelpSidebar from "./sidebars/HelpSidebar.svelte"
-	import ConversationsSidebar from "$lib/client/components/sidebars/ConversationsSidebar.svelte"
-	import LibraryView from "./library/LibraryView.svelte"
+	import { hasDocPage } from "$lib/shared/utils/docsPages"
 	import { useTypedSocket } from "$lib/client/sockets/loadSockets.client"
 	import { getSocket } from "$lib/client/sockets/socketInstance"
 	import {
@@ -58,8 +47,6 @@
 	import { sayUnshownSceneRunFailure } from "$lib/client/components/modals/sceneRunShown"
 	import { compileEntryStateOf } from "$lib/client/components/modals/compileEntryState"
 	import { KeyboardNavigationManager } from "$lib/client/utils/keyboardNavigation"
-	import SettingsSidebar from "$lib/client/components/sidebars/SettingsSidebar.svelte"
-	import ActivitySidebar from "$lib/client/components/sidebars/ActivitySidebar.svelte"
 	import ConnectionTimeoutModal from "$lib/client/components/ConnectionTimeoutModal.svelte"
 	import PipelineReviewModal from "$lib/client/components/pipelines/PipelineReviewModal.svelte"
 	import CapPauseDialog from "$lib/client/components/pipelines/CapPauseDialog.svelte"
@@ -70,6 +57,7 @@
 	import { goto, pushState, replaceState } from "$app/navigation"
 	import {
 		appsAddressVerdict,
+		isAdminOnlyAddress,
 		isAppletLauncherPath,
 		nextWidth,
 		snapWidth,
@@ -96,7 +84,6 @@
 	import JumpPill from "$lib/client/components/shell/JumpPill.svelte"
 	import FullscreenExit from "./FullscreenExit.svelte"
 	import { useSessionFullscreen } from "$lib/client/sessions/fullscreen.svelte"
-	import JumpOverlay from "$lib/client/components/shell/JumpOverlay.svelte"
 	import ShellLoading from "$lib/client/components/shell/ShellLoading.svelte"
 	import {
 		ADMIN_DOT_WORDS,
@@ -135,6 +122,7 @@
 		// and the Data and backups card say these refusals inline, under the
 		// button that asked.
 		"lorebooks:updateMemberToCardVersion:error",
+		"amendments:moveDownTheTree:error",
 		"admin:castLiftNotes:error",
 		"admin:castLiftFollowGreetings:error",
 		// Messages (PLAN-private-messages-2026-10-12): the conversations
@@ -146,6 +134,9 @@
 		// say it, so their refusals keep the catch-all toast.
 		// Voice try-out: the control says the refusal in place.
 		"voicebank:preview:error",
+		// The canvas's copy dialog says every refusal in place: beside the owner
+		// field when it names the owner, else in the dialog.
+		"pipelines:fork:error",
 		"conversations:list:error",
 		"conversations:open:error",
 		"conversations:create:error",
@@ -194,6 +185,11 @@
 		// server's words (PLAN-dc-after-walk2 Q1-4: it arrived twice, once as
 		// "Sessions Retake Turn failed").
 		"sessions:retakeTurn:error",
+		// The session page toasts a refused Continue, Pick who speaks or
+		// narrator's turn itself, in the server's words (`turnFlow`'s
+		// `handleFireTurnError`, the same toast source): raised here as well,
+		// the two merged and the sentence showed as title and text.
+		"sessions:fireTurn:error",
 		// 🚧 Stats says a refused Give to… in the piece's popover (★4, R77).
 		"state:givePiece:error",
 		// 🚧 The session's Attributes card says a refused carry switch under
@@ -256,6 +252,18 @@
 		// the day-one composer as their own toast under the action's name; a
 		// toast here as well was the same sentence twice.
 		"entries:create:error",
+		// The Edit history fold, its clear dialogs and the admin row each say
+		// their own refusal in place; a toast here as well was the same
+		// sentence twice.
+		"entries:redlines:error",
+		"characterVersions:redlines:error",
+		"characterVersions:restoreRedline:error",
+		"characterVersions:clearRedlines:error",
+		"entries:restoreRedline:error",
+		"entries:clearRedlines:error",
+		"entries:redlineCount:error",
+		"admin:redlineSummary:error",
+		"admin:clearRedlines:error",
 		// The absorb window says a refused merge in place (as its own toast
 		// once closed), the duplicates list as its own toast (and reads the
 		// list again); each only the refusal naming its pair.
@@ -368,11 +376,20 @@
 	 * *Remove boundary* (lane E, `sessionPage/pageAsks.ts`) send a request id
 	 * and say their refusal under the divider; the lorebook's own scene edit
 	 * and delete send none and rely on this catch-all, so the events cannot
-	 * join `HANDLED_ERROR_EVENTS` whole.
+	 * join `HANDLED_ERROR_EVENTS` whole. Book settings' timeless copy sends
+	 * one on `lorebooks:duplicate` and says its refusal in the Timeline card;
+	 * a plain Duplicate sends none and keeps its toast.
 	 */
 	const HANDLED_WHEN_ASKED_ERROR_EVENTS = new Set<string>([
 		"scenes:update:error",
-		"scenes:delete:error"
+		"scenes:delete:error",
+		"lorebooks:duplicate:error",
+		"entries:update:error",
+		"entries:delete:error",
+		"amendments:update:error",
+		"entryKnowledge:list:error",
+		"entryKnowledge:setCommonKnowledge:error",
+		"entryKnowledge:setTie:error"
 	])
 
 	/**
@@ -389,41 +406,6 @@
 		"ollama:listRunningModels:error"
 	])
 
-	/**
-	 * 🚧 A refusal whose event name reads as code titled in words instead
-	 * (PLAN-dc-after-walk3 R1-2, the walk's NEW-4: "State Decide failed"
-	 * over "only Maren Holt's player … can change their sheet").
-	 */
-	const ERROR_TITLES: Record<string, string> = {
-		"state:decide:error": "That change was not made",
-		"state:givePiece:error": "Nothing was given",
-		// 🚧 Back · Forward (RF fix 5): the server's sentence under it.
-		"sessions:rewindTurn:error": "Could not go back",
-		"sessions:forwardTurn:error": "Could not go forward",
-		// 🚧 audio.cpp, run by Serene Pub (lane D): the service's own spelling.
-		"audiocpp:start:error": "audio.cpp did not start",
-		"audiocpp:restart:error": "audio.cpp did not restart"
-	}
-
-	// Turns "characters:update:error" into "Characters update failed", etc.
-	// Used only as a fallback title when no specific listener has already
-	// produced a nicer one for a given event.
-	function humanizeErrorEvent(event: string): string {
-		const worded = ERROR_TITLES[event]
-		if (worded) return worded
-		const base = event.replace(/:error$/, "")
-		const words = base
-			.split(":")
-			.flatMap((segment) =>
-				segment.replace(/([a-z0-9])([A-Z])/g, "$1 $2").split(" ")
-			)
-			.filter(Boolean)
-			.map((word) => word.charAt(0).toUpperCase() + word.slice(1))
-			// A service spelled its own way, never "Audiocpp".
-			.map((word) => (word === "Audiocpp" ? "audio.cpp" : word))
-		return `${words.join(" ")} failed`
-	}
-
 	// Generic catch-all error handler. Socket.IO has no glob/wildcard event
 	// matching (a literal event named "**:error" would never fire), so this
 	// uses the real `onAny` API to inspect every event and toast on any
@@ -433,6 +415,12 @@
 	// request's refusal to the tab that asked and no other (`answerAsker` in
 	// `server/sockets/index.ts`), so this toasts in that tab alone.
 	function handleAnyEvent(event: string, payload: any) {
+		// 🚧 Back that left a made lorebook in place says so (D50).
+		if (event === "sessions:rewindTurn" && Array.isArray(payload?.stayed) && payload.stayed.length) {
+			for (const sentence of payload.stayed as string[])
+				notify.info({ title: "Back left a lorebook", description: sentence, source: `socket:sessions:rewindTurn:stayed:${sentence}` })
+			return
+		}
 		if (event === "error" || !event.endsWith(":error")) return
 		if (HANDLED_ERROR_EVENTS.has(event)) return
 		if (
@@ -449,7 +437,7 @@
 		// One source per event: the same refusal twice replaces itself
 		// rather than stacking (L4.4).
 		notify.error({
-			title: humanizeErrorEvent(event),
+			title: errorToastTitle(event),
 			description,
 			source: `socket:${event}`,
 			fromPoll: POLLED_ERROR_EVENTS.has(event)
@@ -540,7 +528,7 @@
 			if (
 				link.view === "help" &&
 				link.slug !== null &&
-				!getDocMeta(link.slug)
+				!hasDocPage(link.slug)
 			)
 				return
 			event.preventDefault()
@@ -889,6 +877,15 @@
 		)
 	})
 	let isAdmin = $derived(!!userCtx.user?.isAdmin)
+	// A member at an address of a view only administrators are given: the
+	// not-found state, decided once the user is known so an administrator
+	// reloading the address never sees it.
+	let addressNotFound = $derived(
+		shouldShowApp &&
+			isAccountsEnabled === true &&
+			!isAdmin &&
+			isAdminOnlyAddress(page.url.pathname)
+	)
 
 	// The one subscriber to the `conversations:` family: the Messages list,
 	// open pages and the unread count the rail's Messages dot reads
@@ -942,6 +939,12 @@
 		const path = page.url.pathname
 		return !path.startsWith("/sessions/") && !path.startsWith("/admin")
 	})
+	/**
+	 * A session route scrolls inside its own panels, so the page's scroll area
+	 * never grows a scrollbar of its own: every width threshold in the session
+	 * reads the width beneath it.
+	 */
+	let onSessionRoute = $derived(page.url.pathname.startsWith("/sessions/"))
 	// The session currently on screen, when there is one. 05 §0a: configuring a
 	// pipeline from the list writes at user scope, and configuring it from
 	// inside a session you own writes at session scope — so the panel has to know
@@ -1555,6 +1558,25 @@
 		).some(visible)
 	}
 
+	/** The Escape whose owner was recorded, and whether something on top had it. */
+	let escapeOwnedBy: { event: KeyboardEvent; onTop: boolean } | null = null
+
+	/**
+	 * Runs first, in the capture phase: a popover or menu closes itself on
+	 * Escape at the document before the shell's bubble handler runs, so asking
+	 * `somethingOnTop()` there would find it already gone.
+	 */
+	function recordEscapeOwner(event: KeyboardEvent) {
+		if (event.key !== "Escape") return
+		escapeOwnedBy = { event, onTop: somethingOnTop() }
+	}
+
+	function escapeOnTop(event: KeyboardEvent): boolean {
+		return escapeOwnedBy?.event === event
+			? escapeOwnedBy.onTop
+			: somethingOnTop()
+	}
+
 	/**
 	 * Ctrl+\ cycles the active view's width, Ctrl+Shift+\ closes it,
 	 * Ctrl/⌘+Shift+F toggles full screen, and Escape steps down ONE layer:
@@ -1584,7 +1606,7 @@
 				event.isComposing ||
 				jumpCtx.isOpen ||
 				layoutEditor.open ||
-				somethingOnTop()
+				escapeOnTop(event)
 			)
 				return
 			event.preventDefault()
@@ -1595,7 +1617,10 @@
 		// 🚧 M2c: an applet's launcher owns Escape (it leaves to Sessions); the views it covers do not step down.
 		if (appletOn) return
 		if (jumpCtx.isOpen || layoutEditor.open) return
-		if (isEditableTarget(event.target) || somethingOnTop()) return
+		if (isEditableTarget(event.target) || escapeOnTop(event)) return
+		// Stepping a view down over its own empty address route (a cold load
+		// of `/characters`) goes Home; Escape never leaves a page.
+		if (viewForPath(page.url.pathname) !== null) return
 		if (fullPageView !== null) {
 			event.preventDefault()
 			void escapeStep(() => setViewWidth(shellPrefs.dockWidth))
@@ -1953,11 +1978,40 @@
 
 	/* ── mobile ────────────────────────────────────────────────────────── */
 
-	// Full page is a desktop shape — below `lg` the view already fills the
-	// screen. Crossing the breakpoint with it set would leave `<main>` hidden
-	// behind a sheet, and closing the sheet would show a blank window.
+	/** The view that was in Focus when the window narrowed. Not reactive. */
+	let focusBeforeNarrow: string | null = null
+
+	// Focus is a desktop shape — below `lg` the view already fills the screen.
+	// Crossing the breakpoint with it set would leave `<main>` hidden behind a
+	// sheet, and closing the sheet would show a blank window. The width a
+	// person chose is theirs: narrowing presents the view as the sheet and
+	// remembers it, and widening puts the same view back in Focus while it is
+	// still the open view; closing it or opening another while narrow forgets
+	// it. Neither direction is a step down: the address stays, and
+	// `syncedFocus` follows `fullPageView` so the "Focus → the address" effect
+	// neither goes Home nor pushes a second entry.
 	$effect(() => {
-		if (!desktop.matches && fullPageView !== null) fullPageView = null
+		const wide = desktop.matches
+		const focused = fullPageView
+		const open = activeView
+		untrack(() => {
+			if (!wide) {
+				if (focused !== null) {
+					focusBeforeNarrow = focused
+					syncedFocus = null
+					fullPageView = null
+				} else if (focusBeforeNarrow !== open) {
+					focusBeforeNarrow = null
+				}
+				return
+			}
+			const remembered = focusBeforeNarrow
+			focusBeforeNarrow = null
+			if (remembered !== null && focused === null && open === remembered) {
+				syncedFocus = remembered
+				fullPageView = remembered
+			}
+		})
 	})
 
 	// Body scroll lock for the Views sheet (moved here from Header.svelte along
@@ -2086,29 +2140,15 @@
 		if (!shouldShowApp || shellRestored) return
 		shellRestored = true
 		try {
-			const raw = localStorage.getItem(SHELL_STATE_KEY)
-			if (!raw) return
-			const saved = JSON.parse(raw) as {
-				openViews?: unknown
-				activeView?: unknown
-			}
-			const keys = Array.isArray(saved.openViews)
-				? saved.openViews
-						.filter(
-							(key): key is string =>
-								typeof key === "string" && isKnownView(key)
-						)
-						.slice(0, MAX_OPEN_VIEWS)
-				: []
-			openViews = keys
+			const restored = restoredShellState(
+				localStorage.getItem(SHELL_STATE_KEY),
+				{ isKnownView, maxOpenViews: MAX_OPEN_VIEWS, desktop: desktop.matches }
+			)
+			openViews = restored.openViews
 			// Oldest last: nothing has been "active" yet this session, so the
 			// order they were opened in is the only recency we have.
-			viewRecency = [...keys].reverse()
-			activeView =
-				typeof saved.activeView === "string" &&
-				keys.includes(saved.activeView)
-					? saved.activeView
-					: null
+			viewRecency = [...restored.openViews].reverse()
+			activeView = restored.activeView
 		} catch {}
 	})
 
@@ -2712,6 +2752,7 @@
 </script>
 
 <svelte:window
+	onkeydowncapture={recordEscapeOwner}
 	onkeydown={(event) => {
 		handleMoreMenuKeydown(event)
 		handleJumpHotkey(event)
@@ -3415,11 +3456,26 @@
 				     margin slot (2026-09-17), so there is nothing left to
 				     reconcile this with. -->
 				<div
-					class="flex-1 overflow-auto {constrainContentWidth
+					class="flex-1 {onSessionRoute
+						? 'overflow-hidden'
+						: 'overflow-auto'} {constrainContentWidth
 						? 'mx-auto w-full max-w-[1120px] min-[2560px]:max-w-[1440px]'
 						: ''}"
 				>
-					{@render children?.()}
+					{#if addressNotFound}
+						<div
+							class="flex h-full flex-col items-center justify-center gap-4"
+							role="alert"
+						>
+							<Icons.FileQuestion size={48} class="opacity-60" />
+							<h1 class="text-lg font-semibold opacity-60">
+								That page doesn't exist
+							</h1>
+							<a href="/" class="btn preset-tonal">Back to Serene Pub</a>
+						</div>
+					{:else}
+						{@render children?.()}
+					{/if}
 				</div>
 			</main>
 
@@ -3428,6 +3484,7 @@
 			     else), replacing the hamburger. -->
 			{#if !fullscreenOn}
 			<nav
+				data-phone-tabbar
 				class="bg-surface-50-950 panel-edge flex shrink-0 items-center justify-around border-t px-1 pt-2 pb-3 lg:hidden"
 				aria-label="Primary navigation"
 			>
@@ -3525,7 +3582,23 @@
 			<JumpPill {jumpCtx} />
 		{/if}
 		{#if jumpCtx.isOpen}
-			<JumpOverlay {jumpCtx} />
+			<!-- The overlay's code loads on its first open: one chunk fetch,
+			     nothing drawn until it lands. Only the overlay itself can close
+			     `jumpCtx`, so a failed load shows the reload notice over the
+			     page — Reload is the way out. -->
+			{#await import("$lib/client/components/shell/JumpOverlay.svelte") then {
+				default: JumpOverlay
+			}}
+				<JumpOverlay {jumpCtx} />
+			{:catch}
+				<div
+					class="bg-surface-950/60 fixed inset-0 z-50 flex items-center justify-center p-4"
+				>
+					<div class="bg-surface-100-900 rounded-xl shadow-xl">
+						{@render viewLoadFailed()}
+					</div>
+				</div>
+			{/await}
 		{/if}
 
 		<!-- ══ the Views sheet ═══════════════════════════════════════════
@@ -3647,45 +3720,159 @@
 		{#if key === "admin"}
 			<!-- The gate asks when the section on screen holds unsaved edits
 			     (`adminUnsavedEdits`). -->
-			<AdminView bind:onclose={viewCloseGates[key]} bind:onescape={viewEscapeGates[key]} />
+			{#await import("$lib/client/admin/AdminView.svelte")}
+				<LoadingState />
+			{:then { default: AdminView }}
+				<AdminView bind:onclose={viewCloseGates[key]} bind:onescape={viewEscapeGates[key]} />
+			{:catch}
+				{@render viewLoadFailed()}
+			{/await}
 		{:else if key === "sampling"}
-			<SamplingSidebar bind:onclose={viewCloseGates[key]} />
+			{#await import("./sidebars/SamplingSidebar.svelte")}
+				<LoadingState />
+			{:then { default: SamplingSidebar }}
+				<SamplingSidebar bind:onclose={viewCloseGates[key]} />
+			{:catch}
+				{@render viewLoadFailed()}
+			{/await}
 		{:else if key === "models"}
-			<ModelsSidebar bind:onclose={viewCloseGates[key]} />
+			{#await import("./sidebars/ModelsSidebar.svelte")}
+				<LoadingState />
+			{:then { default: ModelsSidebar }}
+				<ModelsSidebar bind:onclose={viewCloseGates[key]} />
+			{:catch}
+				{@render viewLoadFailed()}
+			{/await}
 		{:else if key === "loadouts"}
-			<LoadoutsSidebar bind:onclose={viewCloseGates[key]} />
+			{#await import("./sidebars/LoadoutsSidebar.svelte")}
+				<LoadingState />
+			{:then { default: LoadoutsSidebar }}
+				<LoadoutsSidebar bind:onclose={viewCloseGates[key]} />
+			{:catch}
+				{@render viewLoadFailed()}
+			{/await}
 		{:else if key === "connections"}
-			<ConnectionsSidebar bind:onclose={viewCloseGates[key]} />
+			{#await import("./sidebars/ConnectionsSidebar.svelte")}
+				<LoadingState />
+			{:then { default: ConnectionsSidebar }}
+				<ConnectionsSidebar bind:onclose={viewCloseGates[key]} />
+			{:catch}
+				{@render viewLoadFailed()}
+			{/await}
 		{:else if key === "users"}
-			<UsersSidebar bind:onclose={viewCloseGates[key]} />
+			{#await import("./sidebars/UsersSidebar.svelte")}
+				<LoadingState />
+			{:then { default: UsersSidebar }}
+				<UsersSidebar bind:onclose={viewCloseGates[key]} />
+			{:catch}
+				{@render viewLoadFailed()}
+			{/await}
 		{:else if key === "help"}
 			<!-- No `bind:onclose`: the documentation holds no unsaved work, so
 			     there is no gate for it to register. -->
-			<HelpSidebar />
+			{#await import("./sidebars/HelpSidebar.svelte")}
+				<LoadingState />
+			{:then { default: HelpSidebar }}
+				<HelpSidebar />
+			{:catch}
+				{@render viewLoadFailed()}
+			{/await}
 		{:else if key === "settings"}
-			<SettingsSidebar bind:onclose={viewCloseGates[key]} />
+			{#await import("$lib/client/components/sidebars/SettingsSidebar.svelte")}
+				<LoadingState />
+			{:then { default: SettingsSidebar }}
+				<SettingsSidebar bind:onclose={viewCloseGates[key]} />
+			{:catch}
+				{@render viewLoadFailed()}
+			{/await}
 		{:else if key === "activity"}
-			<ActivitySidebar bind:onclose={viewCloseGates[key]} />
+			{#await import("$lib/client/components/sidebars/ActivitySidebar.svelte")}
+				<LoadingState />
+			{:then { default: ActivitySidebar }}
+				<ActivitySidebar bind:onclose={viewCloseGates[key]} />
+			{:catch}
+				{@render viewLoadFailed()}
+			{/await}
 		{:else if key === "characters"}
-			<CharactersSidebar bind:onclose={viewCloseGates[key]} />
+			{#await import("./sidebars/CharactersSidebar.svelte")}
+				<LoadingState />
+			{:then { default: CharactersSidebar }}
+				<CharactersSidebar bind:onclose={viewCloseGates[key]} />
+			{:catch}
+				{@render viewLoadFailed()}
+			{/await}
 		{:else if key === "library"}
 			<!-- No `bind:onclose`: browsing holds no unsaved work. -->
-			<LibraryView />
+			{#await import("./library/LibraryView.svelte")}
+				<LoadingState />
+			{:then { default: LibraryView }}
+				<LibraryView />
+			{:catch}
+				{@render viewLoadFailed()}
+			{/await}
 		{:else if key === "sessions"}
-			<SessionsSidebar
-				bind:onclose={viewCloseGates[key]}
-				sessionId={sessionIdInView}
-			/>
+			{#await import("./sidebars/SessionsSidebar.svelte")}
+				<LoadingState />
+			{:then { default: SessionsSidebar }}
+				<SessionsSidebar
+					bind:onclose={viewCloseGates[key]}
+					sessionId={sessionIdInView}
+				/>
+			{:catch}
+				{@render viewLoadFailed()}
+			{/await}
 		{:else if key === "apps"}
 			<!-- 🚧 M2d: no `bind:onclose`: the list holds no unsaved work. -->
-			<AppsSidebar cards={appletCards} />
+			{#await import("./sidebars/AppsSidebar.svelte")}
+				<LoadingState />
+			{:then { default: AppsSidebar }}
+				<AppsSidebar cards={appletCards} />
+			{:catch}
+				{@render viewLoadFailed()}
+			{/await}
 		{:else if key === "lorebooks"}
-			<LorebooksSidebar bind:onclose={viewCloseGates[key]} />
+			{#await import("./sidebars/LorebooksSidebar.svelte")}
+				<LoadingState />
+			{:then { default: LorebooksSidebar }}
+				<LorebooksSidebar bind:onclose={viewCloseGates[key]} />
+			{:catch}
+				{@render viewLoadFailed()}
+			{/await}
 		{:else if key === "tags"}
-			<TagsSidebar bind:onclose={viewCloseGates[key]} />
+			{#await import("./sidebars/TagsSidebar.svelte")}
+				<LoadingState />
+			{:then { default: TagsSidebar }}
+				<TagsSidebar bind:onclose={viewCloseGates[key]} />
+			{:catch}
+				{@render viewLoadFailed()}
+			{/await}
 		{:else if key === "conversations"}
-			<ConversationsSidebar bind:onclose={viewCloseGates[key]} />
+			{#await import("$lib/client/components/sidebars/ConversationsSidebar.svelte")}
+				<LoadingState />
+			{:then { default: ConversationsSidebar }}
+				<ConversationsSidebar bind:onclose={viewCloseGates[key]} />
+			{:catch}
+				{@render viewLoadFailed()}
+			{/await}
 		{/if}
+	{/snippet}
+	{#snippet viewLoadFailed()}
+		<div
+			class="m-auto flex flex-col items-center gap-3 p-4 text-center"
+			role="alert"
+		>
+			<p class="text-surface-600-400 text-sm">
+				This page did not load. If Serene Pub was just updated, reload
+				to get the new version.
+			</p>
+			<button
+				type="button"
+				class="btn btn-sm preset-tonal-surface"
+				onclick={() => location.reload()}
+			>
+				Reload
+			</button>
+		</div>
 	{/snippet}
 {:else}
 	<!-- Settings or the user not here yet. The gate above stays (pages must
@@ -3746,3 +3933,11 @@
 		}
 	}
 </style>
+
+<!-- Last in the shell, so it follows the page's own title: an address a member
+     may not open is titled as not found. -->
+<svelte:head>
+	{#if addressNotFound}
+		<title>Not found — Serene Pub</title>
+	{/if}
+</svelte:head>

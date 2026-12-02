@@ -171,7 +171,10 @@ const PUBLISHED_HASHES: Record<string, string> = {
 	// (`S.spokenMeta`, the S6 record kept on the line) and a `params` slot
 	// (`replace`, swap the line's earlier speech). Proven speech-only: the
 	// contracts diff for this definition is exactly those two. (was "1f92305dec26b9")
-	"core:outlet/attach-audio@1": "1b89057ef5ad36",
+	// Moved 2026-11-24 (spk-1): the in-port `media` (`S.mediaList`, a line's
+	// spoken files in play order — one take), additive under @1; `audio` stays
+	// the one-file port. (was "1b89057ef5ad36")
+	"core:outlet/attach-audio@1": "69954d887e29f",
 	// Same day, same port, same reason. (was "1427daa9dd3b33")
 	"core:outlet/attach-image@1": "1a83777d127f38",
 	// Moved (L2/L3, contracts batch 2, 2026-09-17) — answer 3, and nothing
@@ -186,7 +189,11 @@ const PUBLISHED_HASHES: Record<string, string> = {
 	// entry's typed fields, checked against its entry type
 	// (`fieldsFindings`) at the review gate and at the commit; review fields
 	// `name`, `content`, `fields`. Additive. (was "15401f006df68c")
-	"core:outlet/create-lore-entry@1": "4906326bc8f09", // pr-6 §C-1: `sources` (+ `match`, `bind` on create)
+	// Moved 2026-11-15 (lane time-t5b): two params, `defaultBeginning` and
+	// `defaultDecayRate` — what a new entry starts with, over its entry type's
+	// default. Additive, no default; no shipped spec sets them, so no document
+	// moves. (was "17b54c04c534e9")
+	"core:outlet/create-lore-entry@1": "172474c373854e", // pr-6 §C-1: `sources` (+ `match`, `bind` on create); lore-match 2026-11-13: `shown`
 	// NEW 2026-10-21 (Lair rewrite D2, L1): change an entry of the session's
 	// lorebook — `entry` (id | write result | name), `name?`, `content?`,
 	// `fields?` (a patch; null clears a field); out `entryId`;
@@ -593,7 +600,10 @@ const PUBLISHED_HASHES: Record<string, string> = {
 	// {direction}, `template` (jinja2), `variables`, `params` {streaming,
 	// gapMs}; `review.fields` ['cues','text']; `skipCodeBlocks` left with the
 	// cue task. (was "d72aee8a96401")
-	"core:oracle/speak@1": "115012f3717eba",
+	// Moved 2026-11-24 (spk-1): the out-port `media` (`S.mediaList`, every file
+	// of the line in play order), additive under @1; `main`/`audio` carry the
+	// first file. (was "115012f3717eba")
+	"core:oracle/speak@1": "815cee5a706ed",
 	// 🚧 NEW 2026-10-28 (speech build, lane A): a line's text → its speech
 	// cues (who speaks each span, in which voice, with which inflection).
 	"core:task/cue-lines@1": "34df3bdd9d588",
@@ -710,7 +720,8 @@ const PUBLISHED_HASHES: Record<string, string> = {
 	// port — the entries its selective logic ruled out, as eligibility verdicts
 	// (lorebooks C2). Edited in place; no migration (the slug's pointer moves at
 	// boot). (was "140fe9926f31bc")
-	"core:query/world-lore@1": "8a660280c2cef",
+	// Moved 2026-11-16 (kn-2a): the params slot gained `knownToSpeaker` (was "8a660280c2cef")
+	"core:query/world-lore@1": "17dd151ca749b6", // 2026-11-19 cm-1-w4: speakerMemory param added (was "10470d82c74e65"); 2026-11-17 wt-1b-fix2: speakerInCast param added (was "2d6c79205a8a5")
 	// Moved (W1, 2026-09-17): gained the `speaker` in-port — a participant
 	// reference naming whose private lore this read is for, wired inside a
 	// repeating clause so two voices of one turn read two pools from one
@@ -730,7 +741,8 @@ const PUBLISHED_HASHES: Record<string, string> = {
 	// Moved 2026-10-02 (lorebooks Wave 8): the keyword lane's new `exclusions` out-
 	// port (lorebooks C2). Edited in place; no migration (the slug's pointer moves
 	// at boot). (was "d57fea94d7a4b")
-	"core:query/character-lore@1": "14fab76b8a3b72",
+	// Moved 2026-11-16 (kn-2a): the params slot gained `knownToSpeaker` (was "14fab76b8a3b72")
+	"core:query/character-lore@1": "1ec6efe5177c34", // 2026-11-19 cm-1-w4: speakerMemory param added (was "194231eec16f7a"); 2026-11-17 wt-1b-fix2: speakerInCast param added (was "1e39536e4c1f9d")
 	// Gained the `channel` param in 0.6-preview (migration 0149, 20 §7);
 	// default 'main' reproduces the legacy read byte-for-byte.
 	//
@@ -777,7 +789,8 @@ const PUBLISHED_HASHES: Record<string, string> = {
 	// Dungeon Crawler roll line) are left out of the read. Default on, so
 	// every other spec reads what it read. Measured with other lanes'
 	// in-flight edits in the tree. (was "4d8a07e5d38b0")
-	"core:query/session-history@1": "bf56f6315cb53",
+	// 2026-11-15 time-t6b: firsthandFor/firsthandBy in-ports added (was "bf56f6315cb53")
+	"core:query/session-history@1": "190e422628e33d", // 2026-11-21 cpl-H2: the `outcomeNumbers` in-port added (wired, the genre's own Show outcomes field decides; unwired, ⏳ the `showDice` fallback) (was "88becba316579")
 	// Lair character turns (owner ruling 2026-09-30): the standing turn plan
 	// a character turn plays from. A new type: no migration.
 	"core:query/turn-plan@1": "a71a679f5d817",
@@ -854,9 +867,11 @@ const PUBLISHED_HASHES: Record<string, string> = {
 	// gained "leave it empty for no ceiling", and display text is stripped
 	// before hashing, so the whole of the movement is the missing `default`.
 	// (was "133fb1aab4e288")
-	"core:query/relationships-perspectives@1": "1a2d5179a4bc15",
+	// 2026-11-19 cm-3-w2: speakerMemory param added (was "1a2d5179a4bc15")
+	"core:query/relationships-perspectives@1": "186a3647253d60",
 	// (was "1a709dd0599745")
-	"core:query/relationships-known@1": "fd3cbb1afbf80",
+	// 2026-11-19 cm-3-w2: speakerMemory param added (was "fd3cbb1afbf80")
+	"core:query/relationships-known@1": "be767c55a631d",
 	// The graph as a ranked retrieval mechanism (ruling 2026-09-10, Q1) — the
 	// same three layers the two nodes above publish as keyed sections, read
 	// instead as candidates in the `relationships` budget band and ordered
@@ -875,7 +890,8 @@ const PUBLISHED_HASHES: Record<string, string> = {
 	// preset turns it off. The cast-wide read (nobody speaking) is the host read's,
 	// not the descriptor's. Proven: the descriptor with only `loreLinks` deleted
 	// hashes to the old pin. (was "11a0d9e6e56a49")
-	"core:query/relationship-search@1": "14d6e302a08f1f",
+	// Moved 2026-11-16 (kn-2a): the params slot gained `knownToSpeaker` (was "14d6e302a08f1f")
+	"core:query/relationship-search@1": "5783fe8be150d", // 2026-11-19 cm-1-w4: speakerMemory param added (was "1a5fd6b54189fd"); 2026-11-17 wt-1b-fix2: speakerInCast param added (was "1b81c3ff16d8fe")
 	"core:query/graph-scenes@1": "3d0bc6433032e",
 	// The third gather branch, added in 0.6 after its absence was found: the
 	// split into world and character lore left `history` with no node, so those
@@ -898,7 +914,8 @@ const PUBLISHED_HASHES: Record<string, string> = {
 	// Moved 2026-10-02 (lorebooks Wave 8): the keyword lane's new `exclusions` out-
 	// port (lorebooks C2). Edited in place; no migration (the slug's pointer moves
 	// at boot). (was "e1166297a747a")
-	"core:query/history-entries@1": "1403d2cf364be7",
+	// Moved 2026-11-16 (kn-2a): the params slot gained `knownToSpeaker` (was "dd12a4e6fec4c")
+	"core:query/history-entries@1": "319793569a352", // 2026-11-19 cm-1-w4: speakerMemory param added (was "1f75b839ead8b3"); 2026-11-17 wt-1b: speakerInCast param added (was "12766ab08547dc"); 2026-11-15 time-t6c1: firsthandFor/firsthandBy in-ports added (was "1403d2cf364be7")
 	// Re-projected by 0186: the same `scanDepth` correction, on this type's own
 	// duplicate declaration of the field. Deliberately still a separate schema
 	// rather than folded into the shared `loreSlots` — the two overlap in that
@@ -969,7 +986,8 @@ const PUBLISHED_HASHES: Record<string, string> = {
 	// Moved 2026-10-02 (lorebooks Wave 8): the new `exclusions` out-port (lorebooks
 	// C2). Edited in place; no migration (the slug's pointer moves at boot). (was
 	// "404416a976bd")
-	"core:query/lorebook-triggers@1": "190c56d8514e39",
+	// Moved 2026-11-16 (kn-2a): the params slot gained `knownToSpeaker` (was "190c56d8514e39")
+	"core:query/lorebook-triggers@1": "1519ac452612aa", // 2026-11-19 cm-1-w4: speakerMemory param added (was "1408f4f7947c"); 2026-11-17 wt-1b-fix2: speakerInCast param added (was "16fd141a62a540")
 	// A **new** type (2026-09-17), so no migration and no bump — the same
 	// sentence `entry-keys@1` below stands on. It is the **listing** door the
 	// five definitions above are not: no mechanism runs, nothing is scored, and
@@ -998,7 +1016,8 @@ const PUBLISHED_HASHES: Record<string, string> = {
 	// false) — each row's lore links, said from the row, on `links`. Additive:
 	// off, a row carries no `links`. Proven: the snapshot entry with only that
 	// param deleted hashes back to the old pin. (was "13572f1bddbdd1")
-	"core:query/lorebook-entries@1": "3763af6fd2ef8",
+	// Moved 2026-11-16 (kn-2a): the params slot gained `knownToSpeaker` (was "3763af6fd2ef8")
+	"core:query/lorebook-entries@1": "124595b0cfa692", // 2026-11-19 cm-1-w4: speakerMemory param added (was "22fb8e73e9705"); 2026-11-17 wt-1b-fix2: speakerInCast param added (was "1d216a5ff76edb")
 	// A **new** type, so no migration and no bump — policy's own sentence,
 	// "adding a new type is safe and needs no migration". Nothing else in this
 	// table moved when it landed, which is the check that says the declaration
@@ -1047,7 +1066,8 @@ const PUBLISHED_HASHES: Record<string, string> = {
 	// semantics — the leak guard for an arm inside a per-voice clause (lorebooks C3,
 	// R3). Edited in place; no migration (the slug's pointer moves at boot). (was
 	// "1e4527ac6d1122")
-	"core:query/vector-search@1": "3ecd7d4089af2",
+	// Moved 2026-11-16 (kn-2a): the params slot gained `knownToSpeaker` (was "3ecd7d4089af2")
+	"core:query/vector-search@1": "1ddf6842e8298b", // 2026-11-19 cm-1-w4: speakerMemory param added (was "c895bfa8b3ca"); 2026-11-17 wt-1b-fix2: speakerInCast param added (was "821f094ea983f")
 	// New 2026-10-02 (lorebooks C2/R4, E-2): the cast's presences as the run's
 	// session reads them — its line, and `at` its story clock. A new type.
 	// E M0 2026-10-28: the `atHour` in-port and `placements` out-port (lane T3/T4, SHAPES L3). (was "68689a20c23d4")
@@ -1067,7 +1087,8 @@ const PUBLISHED_HASHES: Record<string, string> = {
 	// `maxEntries` 0→5 / `maxMessages` 0→20: retrieval on by default (R5, A23(b)).
 	// Edited in place; no migration (the slug's pointer moves at boot). (was
 	// "1c6d05c53e6a7c")
-	"core:query/entity-search@1": "1b90356d30b294",
+	// Moved 2026-11-16 (kn-2a): the params slot gained `knownToSpeaker` (was "1b90356d30b294")
+	"core:query/entity-search@1": "be00c0c050f3e", // 2026-11-19 cm-1-w4: speakerMemory param added (was "1999d3190ce309"); 2026-11-17 wt-1b-fix2: speakerInCast param added (was "3c5fd0b2bbc57")
 	// Documentation search (U5g, R-18, 2026-09-16) — the guide genre's one
 	// retrieval mechanism: the compiled docs' sections, scored against the
 	// newest messages, published in the `worldLore` band. A **new** type id.
@@ -1099,7 +1120,8 @@ const PUBLISHED_HASHES: Record<string, string> = {
 	// Moved 2026-10-02 (lorebooks Wave 8): the `speaker` in-port (lorebooks C3, R3).
 	// Edited in place; no migration (the slug's pointer moves at boot). (was
 	// "14722f3bd64182")
-	"core:query/entity-link@1": "1ec6b7b641ddd5",
+	// Moved 2026-11-16 (kn-2a): the params slot gained `knownToSpeaker` (was "1ec6b7b641ddd5")
+	"core:query/entity-link@1": "19387f81e1c718", // 2026-11-19 cm-1-w4: speakerMemory param added (was "13527111b3ff52"); 2026-11-17 wt-1b-fix2: speakerInCast param added (was "81843215bfe37")
 	// Gained a `variables` slot for its post-budget lore and history in
 	// 0.6-preview. Re-projected by migration 0108, on the same terms as 0107.
 	// Migration 0095 — answer 3.
@@ -1206,7 +1228,7 @@ const PUBLISHED_HASHES: Record<string, string> = {
 	// system block so the top of the prompt stays cache-stable. Nothing else
 	// moved: with the old order put back the descriptor hashes to the old pin.
 	// (was "a09e1d06836e8")
-	"core:task/assemble@2": "77b5ad64835be" /* (was "980fcefab8e91") — lead, sense-prm 2026-11-12: the earlier-scenes query and block (optional in-port, renders entry) */,
+	"core:task/assemble@2": "13d026c54e7d85" /* (was "77b5ad64835be") — time-t7d 2026-11-15: renders storyCalendar (core:var/story-calendar@1), additive; (was "980fcefab8e91") — lead, sense-prm 2026-11-12: the earlier-scenes query and block (optional in-port, renders entry) */,
 	// Tool calling's pure halves (20 §9), added 2026-08-26. New types — a
 	// row inserts and conflicts with nothing.
 	// Moved (enum member labels, 2026-09-29): `style` gained `members` — a label
@@ -1849,14 +1871,18 @@ const PUBLISHED_HASHES: Record<string, string> = {
 	"core:query/round-worth@1": "17f5045d5976ed",
 	"core:query/scene-boundaries@1": "12e77a18036ca5" /* new — lead, sense-scn 2026-11-12 */,
 	"core:query/scene-summary-due@1": "d78f075f52a77" /* new — lead, sense-sum 2026-11-12 */,
-	"core:query/earlier-scenes@1": "baf88f0f6b87b" /* new — lead, sense-prm 2026-11-12 */,
-	"core:outlet/summarize-finished-scene@1": "1443315d18526" /* new — lead, sense-sum 2026-11-12 */,
+	"core:query/earlier-scenes@1": "aa4e28812223", // 2026-11-20 cpl-D2: optional `channel` in-port added, the story channel read (was "10fa88f1ee79a6"); 2026-11-19 cm-1-w4: speakerMemory param added (was "1b5872c29105dc"); 2026-11-17 wt-1b: speakerInCast param added (was "3dbaa76aa7888"); 2026-11-15 time-t6b: firsthandFor/firsthandBy in-ports added (was "baf88f0f6b87b")
+	// Moved 2026-11-16 (kn-2a): the params slot gained `knownToSpeaker` (was "1ee43a2b9ae71a")
+	"core:query/entries-named@1": "14a7060b2bbc4b" /* 2026-11-19 cm-1-w4: speakerMemory param added (was "15e306b5646f3c"); 2026-11-17 wt-1b-fix2: speakerInCast param added (was "135590a5eb0239"); new — lead, lore-match 2026-11-13 */,
+	"core:outlet/summarize-finished-scene@1": "1803781561967b" /* (was "1443315d18526") — lead, 2026-11-13: it declares `review.fields` (every effectful definition does; the SDK's forms test caught the gap). */,
 	// New 2026-10-31 (M2c path B; pinned by E): the Guide's draft reader (T) and the four library outlets (T), each with review.fields.
 	"core:task/read-library-draft@1": "143fcc2d9e0fb7",
 	"core:outlet/create-character@1": "11cab3736ed8b5",
 	"core:outlet/update-character@1": "17f8558f4845b3",
 	// New 2026-11-06 (cv-sdk): a session's story write to one cast member (review on `changes`).
 	"core:outlet/update-cast-member@1": "b14c341a7644",
+	// New 2026-11-16 (kn-4b): notes that a cast member came to know an entry in play.
+	"core:outlet/note-entry-knowledge@1": "14fcb5d12c8d76",
 	"core:outlet/create-lorebook@1": "5c69133a08a97",
 	"core:outlet/set-lorebook-annex-field@1": "44910c1fc9bad",
 	// 2026-10-28 (E-fix T-1): convert-ruleset declares `review: { fields: [] }`, so its pin moved.
@@ -1913,11 +1939,19 @@ const PUBLISHED_HASHES: Record<string, string> = {
 	// moves these hashes: roles, render, source kind, export key, the anchor
 	// policy and the declared `fields` schema are all contract, so changing any
 	// of them is `@2` and not an edit here.
-	"core:entry/world-lore@1": "100f8933de881b",
+	// Moved 2026-11-15 (lane time-t5b; owner 2026-11-14, §8 item 4): declares
+	// `defaultBeginning` and `defaultDecayRate`, what an entry a session
+	// creates starts with. Same `@1` under the freeze; the pointer moves at boot.
+	// (was "100f8933de881b")
+	"core:entry/world-lore@1": "4dc31b709358e",
 	// Moved 2026-09-30 (same ruling): `render` names `core:var/character-lore@1`
 	// in place of the `character-card` destination. With it put back the
 	// descriptor hashes to the old pin (was "50f9370f3ab1").
-	"core:entry/character-lore@1": "16fb98fc8626a4",
+	// Moved 2026-11-15 (lane time-t5b; owner 2026-11-14, §8 item 4): declares
+	// `defaultBeginning` and `defaultDecayRate`, what an entry a session
+	// creates starts with. Same `@1` under the freeze; the pointer moves at boot.
+	// (was "16fb98fc8626a4")
+	"core:entry/character-lore@1": "999e2ea3c174f",
 	// A15 (2026-09-30): month and day take the story-time rule's range
 	// (`STORY_TIME_PART_RANGES` — a floor of 1, no ceiling) instead of a
 	// Gregorian 1–12 / 1–31 that refused dates the book's calendar allows.
@@ -1934,7 +1968,9 @@ const PUBLISHED_HASHES: Record<string, string> = {
 	// entry. Same `@1` under the freeze; the app asks the role map
 	// (`declaresParent`), and the history-anchor clear migration empties any
 	// stored filing. (was "c52dca49f40fd")
-	"core:entry/history@1": "1d2cdefaa3b6d2",
+	// Moved (was "1d2cdefaa3b6d2") 2026-11-16, tl-2d: history year has no default
+	// (the declared `default: 1` is gone; `year` stays `required`).
+	"core:entry/history@1": "1d00acc7a87392",
 	// NEW (L3, 2026-09-17): a place the story can be in, and can be walked out
 	// of. World lore's roles and fields, the `worldLore` band, rendered by the
 	// world-lore variable — what earns it a type is that a place is a thing
@@ -1955,7 +1991,11 @@ const PUBLISHED_HASHES: Record<string, string> = {
 	// profile. Same `@1` under the freeze. Proven: the snapshot with
 	// `entryShape.exportKey` removed hashes to the old pin.
 	// (was "124df05bc5d692")
-	"core:entry/location@1": "98ba6f0d87011",
+	// Moved 2026-11-15 (lane time-t5b; owner 2026-11-14, §8 item 4): declares
+	// `defaultBeginning` and `defaultDecayRate`, what an entry a session
+	// creates starts with. Same `@1` under the freeze; the pointer moves at boot.
+	// (was "98ba6f0d87011")
+	"core:entry/location@1": "ed97be0eba767",
 	// NEW (attributes phase 3a, 2026-09-26): a thing somebody can hold. World
 	// lore's roles, band and layout plus `supply` (unique · limited ·
 	// unlimited) and `supplyLimit`.
@@ -1963,7 +2003,11 @@ const PUBLISHED_HASHES: Record<string, string> = {
 	// item; only the 0.5-compat export profile writes it as world lore. Same
 	// `@1` under the freeze. Proven: the snapshot with `entryShape.exportKey`
 	// removed hashes to the old pin. (was "1eea67730e8c97")
-	"core:entry/item@1": "12c63b4101539c",
+	// Moved 2026-11-15 (lane time-t5b; owner 2026-11-14, §8 item 4): declares
+	// `defaultBeginning` and `defaultDecayRate`, what an entry a session
+	// creates starts with. Same `@1` under the freeze; the pointer moves at boot.
+	// (was "12c63b4101539c")
+	"core:entry/item@1": "95957352e862f",
 	// NEW (rulesets W3-S, 2026-10-17): the entry types a ruleset's
 	// repertoires derive (`core:entry/<ruleset>.<repertoire>@1`) — Story's
 	// things and conditions, Vis Itineris's eight entryable repertoires.

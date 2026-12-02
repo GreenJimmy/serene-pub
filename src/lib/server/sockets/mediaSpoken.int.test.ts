@@ -142,7 +142,7 @@ describe("cull", () => {
 		await ensureVariant(db, sp, MediaVariant.THUMB)
 		const rows = await variantRows(sp.id)
 		expect(rows.length).toBeGreaterThanOrEqual(2)
-		const abs = rows.map((r) => resolveMediaPath(r.path))
+		const abs = rows.map((r) => resolveMediaPath(r.path!))
 		for (const a of abs) await fs.access(a)
 
 		const derived = await cullableDerived(owner)
@@ -163,7 +163,7 @@ describe("cull", () => {
 })
 
 describe("media:spokenSummary / media:clearSpoken", () => {
-	test("per session: owner and admin allowed, stranger refused; counts correct; others untouched", async () => {
+	test("per session: the owner allowed, an administrator and a stranger refused (G6); counts correct; others untouched", async () => {
 		await wipe()
 		const { mediaSpokenSummary, mediaClearSpoken } = await import("./media")
 		const a1 = await spoken(owner, sessA)
@@ -175,8 +175,14 @@ describe("media:spokenSummary / media:clearSpoken", () => {
 		expect(sum.sessionId).toBe(sessA)
 		const expectBytes = (await variantRows(a1.id)).concat(await variantRows(a2.id)).reduce((s, v) => s + v.bytes, 0)
 		expect(sum.bytes).toBe(expectBytes)
-		const adminSum = await mediaSpokenSummary.handler(sock(admin, true), { sessionId: sessA }, noop)
-		expect(adminSum.count).toBe(2)
+		// Old: any administrator read and cleared any session's audio. Now: only its owner.
+		await expect(
+			mediaSpokenSummary.handler(sock(admin, true), { sessionId: sessA }, noop)
+		).rejects.toThrow("Session not found.")
+		await expect(
+			mediaClearSpoken.handler(sock(admin, true), { sessionId: sessA }, noop)
+		).rejects.toThrow("Session not found.")
+		expect(await exists(a1.id)).toBe(true)
 		await expect(
 			mediaSpokenSummary.handler(sock(stranger), { sessionId: sessA }, noop)
 		).rejects.toThrow()
@@ -334,6 +340,112 @@ describe("sweepSpokenAudio", () => {
 		expect(await exists(old.id)).toBe(false)
 		expect(await exists(plainOld.id)).toBe(true)
 		await s.writeKeepSpokenAudio(db, "forever")
+	})
+})
+
+describe("a line spoken as several files", () => {
+	const DAY = 24 * 60 * 60 * 1000
+
+	// One message in sessA: three spoken files in order, then a person's voice note.
+	async function line() {
+		const files = [await spoken(owner, sessA), await spoken(owner, sessA), await spoken(owner, sessA)]
+		const note = await mk({ userId: owner, sessionId: sessA, meta: null })
+		const [m] = await db
+			.insert(schema.messages)
+			.values({
+				sessionId: sessA,
+				role: "assistant",
+				content: "x",
+				metadata: { spoken: { assetIds: files.map((f) => f.id) } }
+			} as any)
+			.returning()
+		const { appendParts } = await import("$lib/server/messages/store")
+		await appendParts(
+			db,
+			m.id,
+			[...files, note].map((f) => ({ type: "core:audio", data: { assetId: f.id } }))
+		)
+		return { messageId: m.id, files, note }
+	}
+	async function partCount(messageId: number) {
+		const rows = await db
+			.select({ id: schema.messageParts.id })
+			.from(schema.messageParts)
+			.where(eq(schema.messageParts.messageId, messageId))
+		return rows.length
+	}
+	async function target(messageId: number) {
+		const { getMessage } = await import("$lib/server/messages/store")
+		const msg = await getMessage(db, messageId)
+		return msg!
+	}
+
+	test("the summary counts the three spoken files, not the voice note", async () => {
+		await wipe()
+		const { mediaSpokenSummary } = await import("./media")
+		await line()
+		const sum = await mediaSpokenSummary.handler(sock(owner), { sessionId: sessA }, noop)
+		expect(sum.count).toBe(3)
+	})
+
+	test("clear deletes the three spoken files, keeps the voice note's file and all four parts", async () => {
+		await wipe()
+		const { mediaClearSpoken } = await import("./media")
+		const { messageId, files, note } = await line()
+		const out = await mediaClearSpoken.handler(sock(owner), { sessionId: sessA }, noop)
+		expect(out.cleared).toBe(3)
+		expect(await Promise.all(files.map((f) => exists(f.id)))).toEqual([false, false, false])
+		expect(await exists(note.id)).toBe(true)
+		expect(await partCount(messageId)).toBe(4)
+	})
+
+	test("the sweep removes all three files older than N days and leaves the voice note", async () => {
+		await wipe()
+		const { sweepSpokenAudio } = await import("$lib/server/media/spokenRetention")
+		const s = await import("$lib/server/media/spoken")
+		const { messageId, files, note } = await line()
+		const now = new Date("2026-10-28T12:00:00.000Z")
+		for (const f of [...files, note])
+			await db
+				.update(schema.files)
+				.set({ createdAt: new Date(now.getTime() - 8 * DAY) })
+				.where(eq(schema.files.id, f.id))
+		await s.writeKeepSpokenAudio(db, 7)
+		const r = await sweepSpokenAudio(db, now)
+		await s.writeKeepSpokenAudio(db, "forever")
+		expect(r.cleared).toBe(3)
+		expect(await Promise.all(files.map((f) => exists(f.id)))).toEqual([false, false, false])
+		expect(await exists(note.id)).toBe(true)
+		expect(await partCount(messageId)).toBe(4)
+	})
+
+	test("the derived cull lists the three and removes them, not the voice note", async () => {
+		await wipe()
+		const { mediaCullDerived } = await import("./media")
+		const { cullableDerived } = await import("$lib/server/media/cull")
+		const { files, note } = await line()
+		const derived = await cullableDerived(owner)
+		expect([...derived.spokenFileIds].sort((a, b) => a - b)).toEqual(files.map((f) => f.id).sort((a, b) => a - b))
+		const res = await mediaCullDerived.handler(sock(owner), {}, noop)
+		expect(res.spokenFiles).toBe(3)
+		expect(await Promise.all(files.map((f) => exists(f.id)))).toEqual([false, false, false])
+		expect(await exists(note.id)).toBe(true)
+	})
+
+	test("re-speaking after the files are gone swaps the three dead parts, no orphans, keeps the voice note's part", async () => {
+		await wipe()
+		const { mediaClearSpoken } = await import("./media")
+		const { replaceSpokenAudio } = await import("$lib/server/pipelines/runtime/host.helpers")
+		const { messageId, note } = await line()
+		await mediaClearSpoken.handler(sock(owner), { sessionId: sessA }, noop)
+		const out = await replaceSpokenAudio(db as any, (await target(messageId)) as any, [])
+		expect(out.swapped).toBe(3)
+		expect(out.orphans).toEqual([])
+		const left = await db
+			.select({ data: schema.messageParts.data })
+			.from(schema.messageParts)
+			.where(eq(schema.messageParts.messageId, messageId))
+		expect(left.map((p) => (p.data as { assetId: number }).assetId)).toEqual([note.id])
 	})
 })
 

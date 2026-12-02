@@ -44,11 +44,22 @@ const domTests = ["src/**/*.dom.test.ts", "src/**/*.dom.test.svelte.ts"]
  * searches nothing there — no embedding connection is starred — and never
  * reaches the timeout). Pulled into their own sequential project rather than
  * budgeted per-file, because the contention is the suite's, not any one
- * file's to fix.
+ * file's to fix. The engine-conversion files run real conversions of about
+ * 1.4 GB peak each, inside the test process itself (the stages are Workers),
+ * so they never run beside one another or the rest.
  */
 const serialInt = [
 	"src/lib/server/pipelines/measure/**/*.int.test.ts",
-	"src/lib/server/pipelines/parity/**/*.int.test.ts"
+	"src/lib/server/pipelines/parity/**/*.int.test.ts",
+	"src/lib/server/db/engineConversion/convert.int.test.ts",
+	"src/lib/server/db/engineConversion/tableCheck.int.test.ts",
+	"src/lib/server/db/engineConversionBoot.int.test.ts",
+	"src/lib/server/db/engineConversion/boot.int.test.ts",
+	"src/lib/server/db/recoveryEngine.int.test.ts",
+	"src/lib/server/db/logTrim.int.test.ts",
+	"src/lib/server/attic/restorePath.int.test.ts",
+	"src/lib/server/attic/upgrade.engine.int.test.ts",
+	"scripts/check-db-lock.int.test.ts"
 ]
 
 /**
@@ -63,9 +74,25 @@ const shared = {
 	setupFiles: ["./vitest.setup.ts"]
 }
 
+/**
+ * 🚧 Evidence for tuning the suite: set `SERENE_PUB_TEST_REPORT` to a file path
+ * and the run also writes Vitest's json report there (per-file start and end,
+ * per-test durations) and prints the slowest imports. Unset, a run reports as
+ * it always has.
+ */
+const evidencePath = process.env.SERENE_PUB_TEST_REPORT
+const evidence = evidencePath
+	? {
+			reporters: ["default", "json"],
+			outputFile: { json: evidencePath },
+			experimental: { importDurations: { print: true, limit: 60 } }
+		}
+	: {}
+
 export default defineConfig({
 	plugins: [sveltekit()],
 	test: {
+		...evidence,
 		/**
 		 * Remove what an earlier run could not.
 		 *
@@ -77,7 +104,10 @@ export default defineConfig({
 		 * pass runs once, before any file, and only touches leftovers old
 		 * enough that no run in progress can be inside them.
 		 */
-		globalSetup: ["./scripts/testTempDirs.ts"],
+		globalSetup: [
+			"./scripts/testTempDirs.ts",
+			"./scripts/testDbTemplate.ts"
+		],
 		projects: [
 			{
 				extends: true,

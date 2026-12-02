@@ -9,25 +9,47 @@
 	 * the same read the Admin view's dots come from, so the two cannot
 	 * disagree. Asked again every time this page opens.
 	 */
-	import { getContext, onMount } from "svelte"
+	import { getContext, onMount, untrack } from "svelte"
 	import { adminPage as page } from "$lib/client/admin/adminRouter.svelte"
-	import * as Icons from "@lucide/svelte"
+	import {
+		ChevronRight,
+		Database,
+		Download,
+		Globe,
+		Loader2,
+		Puzzle,
+		Target,
+		Users,
+		Workflow
+	} from "@lucide/svelte"
 	import AdminPageHeader from "$lib/client/components/admin/AdminPageHeader.svelte"
 	import { adminHealth } from "$lib/client/admin/adminHealth.svelte"
 	import { appVersionDisplay } from "$lib/shared/constants/version"
 	import { castLiftOverviewLine } from "$lib/client/admin/sections/data/castUpgradeWords"
+	import { checkedLine } from "./checkedLine"
 
 	const userCtx: { user: SelectUser } = getContext("userCtx")
 
 	onMount(() => {
 		const disconnect = adminHealth.connect(!!userCtx.user?.isAdmin)
 		// `connect` asks on the first consumer only; the Overview opening is
-		// always worth a fresh read.
-		if (!adminHealth.loading) adminHealth.refresh()
+		// always worth a fresh read, and the one place that asks the server to
+		// re-check the connections behind the loadouts.
+		adminHealth.refresh({ recheck: true })
 		return disconnect
 	})
 
 	let ov = $derived(adminHealth.overview)
+
+	// The check time this page first saw. Opening the page asks for a
+	// re-check after that first answer, so a later, different time is the
+	// check this opening caused.
+	let firstCheckedAt = $state<string | null | undefined>(undefined)
+	$effect(() => {
+		const at = ov?.models.checkedAt
+		if (ov && untrack(() => firstCheckedAt) === undefined)
+			firstCheckedAt = at ?? null
+	})
 	let attention = $derived(adminHealth.attention)
 	let firstErrorId = $derived(attention.find((a) => a.level === "error")?.id)
 
@@ -78,10 +100,19 @@
 		 */
 		href?: string
 	}
+	/** The icon per overview card, by the name each card declares. */
+	const CARD_ICONS = {
+		Target,
+		Users,
+		Globe,
+		Database,
+		Workflow,
+		Puzzle
+	}
 	interface Card {
 		title: string
 		href: string
-		icon: keyof typeof Icons
+		icon: keyof typeof CARD_ICONS
 		lines: Line[]
 		progress?: { value: number; max: number; label: string }
 	}
@@ -97,6 +128,10 @@
 			? Date.now() - Date.parse(d.lastBackupAt)
 			: Infinity
 		const staleBackup = backupAge > 48 * 60 * 60 * 1000
+		const checked = checkedLine(m.checkedAt, firstCheckedAt, ago)
+		const failing = (m.syncErrors ?? []).filter(
+			(c) => c.capabilities.length > 0
+		)
 
 		return [
 			{
@@ -107,17 +142,38 @@
 				// most jobs are optional and off is a fine answer, so only a
 				// job this pub needs is counted. The same `missing` the Needs
 				// you list makes one gold item each from (`attention.ts`), so
-				// the card, the list and the rail's dot say one thing.
+				// the card, the list and the rail's dot say one thing. A
+				// connection that fills a loadout and has stopped answering is a
+				// red line of its own, the same words and link as Needs you; one
+				// that fills none is not listed. The green line is only for a pub
+				// with nothing failing and nothing missing.
 				lines: [
-					m.missing.length
-						? {
-								tone: "primary",
-								text: `${plural(m.missing.length, "loadout")} need${m.missing.length === 1 ? "s" : ""} a model`
-							}
-						: {
-								tone: "success",
-								text: "Every loadout this pub needs is filled"
-							}
+					...failing.map(
+						(c): Line => ({
+							tone: "error",
+							text: `${c.name} is not answering`,
+							href: `/admin/connections/${c.connectionId}#models`
+						})
+					),
+					...(m.missing.length
+						? [
+								{
+									tone: "primary" as const,
+									text: `${plural(m.missing.length, "loadout")} need${m.missing.length === 1 ? "s" : ""} a model`
+								}
+							]
+						: []),
+					...(failing.length || m.missing.length
+						? []
+						: [
+								{
+									tone: "success" as const,
+									text: "Every loadout this pub needs is filled"
+								}
+							]),
+					...(checked
+						? [{ tone: "surface" as const, text: checked }]
+						: [])
 				]
 			},
 			{
@@ -262,7 +318,7 @@
 				<!-- The launcher can apply it: Admin › Updates downloads,
 				     verifies and restarts into it. -->
 				<a href="/admin/updates" class="btn preset-filled-primary-500">
-					<Icons.Download size={16} aria-hidden="true" />
+					<Download size={16} aria-hidden="true" />
 					Update to {page.data?.latestReleaseTag ?? "the new version"}
 				</a>
 			{:else if page.data?.isNewerReleaseAvailable}
@@ -272,7 +328,7 @@
 					rel="noopener"
 					class="btn preset-tonal"
 				>
-					<Icons.Download size={16} aria-hidden="true" />
+					<Download size={16} aria-hidden="true" />
 					Get {page.data?.latestReleaseTag ?? "the update"}
 				</a>
 			{/if}
@@ -293,7 +349,7 @@
 			</div>
 			{#if !ov}
 				<p class="text-surface-600-400 flex items-center gap-2 text-sm">
-					<Icons.Loader2
+					<Loader2
 						size={16}
 						class="animate-spin"
 						aria-hidden="true"
@@ -350,7 +406,7 @@
 		{#if cards.length}
 			<div class="overview-grid grid gap-3 @min-[700px]/content:gap-4">
 				{#each cards as card (card.title)}
-					{@const IconCmp = Icons[card.icon] as any}
+					{@const IconCmp = CARD_ICONS[card.icon]}
 					<a
 						href={card.lines.find((l) => l.href)?.href ?? card.href}
 						class="panel-card hover:bg-surface-200-800 focus-visible:outline-primary-500 flex flex-col gap-3 transition-colors focus-visible:outline-2"
@@ -366,7 +422,7 @@
 							>
 								{card.title}
 							</h2>
-							<Icons.ChevronRight
+							<ChevronRight
 								size={16}
 								class="text-surface-500 shrink-0"
 								aria-hidden="true"
@@ -374,14 +430,16 @@
 						</div>
 						<ul class="flex flex-col gap-1.5">
 							{#each card.lines as line, i (i)}
-								<li class="flex items-start gap-2 text-chip">
+								<li class="text-chip flex items-start gap-2">
 									<span
 										class="mt-[5.5px] size-2 shrink-0 rounded-full {DOT[
 											line.tone
 										]}"
 										aria-hidden="true"
 									></span>
-									<span class="overview-line min-w-0 break-words">
+									<span
+										class="overview-line min-w-0 break-words"
+									>
 										{line.text}
 									</span>
 								</li>

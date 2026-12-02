@@ -6,7 +6,22 @@ import {
 	isDatabaseUnopenableError,
 	type DatabaseUnopenableError
 } from "$lib/server/db/errors"
+import {
+	activeEngineConversion,
+	isEngineBootRefusal,
+	type EngineBootState
+} from "$lib/server/db/engineConversion/state"
+import { describeEngineBootState } from "$lib/server/db/engineConversion/page"
 import * as schema from "$lib/server/db/schema"
+import { raiseHeldTableCheckNotice } from "$lib/server/db/tableCheckNotice"
+import { runWithBootMarker } from "$lib/server/startup/bootMarkers"
+import {
+	endStartupProgress,
+	finishStartupStep,
+	listStartupStep,
+	setStartupStepProgress,
+	startStartupStep
+} from "$lib/server/startup/progress"
 
 /**
  * Ordered startup tasks that run once, after the database is ready.
@@ -45,6 +60,11 @@ export interface StartupTask {
 	 * launcher's health reports `failed` (see `getStartupFailures`).
 	 */
 	failsHealth?: boolean
+	/**
+	 * One-shot: skipped once this boot marker exists; written after a clean
+	 * run — `startup/bootMarkers.ts`, ★P9.
+	 */
+	doneMarker?: string
 	run: () => Promise<void>
 }
 
@@ -57,8 +77,11 @@ export const startupTasks: StartupTask[] = [
 		 * the emptied `users` table. **Critical**: a failure rolls the restore
 		 * back and stops the boot rather than serving an empty app over
 		 * somebody's data — the attic is still there, and the next start tries
-		 * again. With no attic (every install but an upgrading 0.5.3) it is one
-		 * catalog query.
+		 * again. With no attic (every install but an upgrading 0.5.3) the restore
+		 * is one catalog query. Once the accounts exist the task also raises the
+		 * table-check notification the start that moved the database held
+		 * (`db/tableCheckNotice.ts`): once, to every administrator, never
+		 * stopping the boot; with nothing held it costs no query.
 		 */
 		name: "attic",
 		critical: true,
@@ -69,6 +92,8 @@ export const startupTasks: StartupTask[] = [
 				console.log(
 					`[attic] 0.5.3 data restored in the 0.6 shape; its upgrade notes are in Admin → History once the configurations are wired`
 				)
+			// Administrators' accounts exist from here on every start (restored from the attic on a 0.5.3 one).
+			await raiseHeldTableCheckNotice(db)
 		}
 	},
 	{
@@ -201,6 +226,21 @@ export const startupTasks: StartupTask[] = [
 	},
 	{
 		/**
+		 * 🚧 The admin's per-host LLM lane widths (`llm_lane_widths`, perf-I,
+		 * ★P2-b): handed to the LLM queue before anything can generate. Every
+		 * boot, never one-shot. A failed read leaves every host on its derived
+		 * default (1 local or managed, 4 known cloud).
+		 */
+		name: "llm-lane-widths",
+		run: async () => {
+			const { ensureLlmLaneWidthsLoaded } = await import(
+				"$lib/server/connections/llmLaneWidths"
+			)
+			await ensureLlmLaneWidthsLoaded()
+		}
+	},
+	{
+		/**
 		 * Pipeline tables: the type registry, and core's own published specs.
 		 *
 		 * Separate from the seed `sync()` in db/index.ts because the two are
@@ -290,9 +330,11 @@ export const startupTasks: StartupTask[] = [
 		 * launcher's health (`failsHealth`), not to the boot. Lives as long as
 		 * the attic does (its ETL writes seats without members); delete both
 		 * at the RC1 squash.
+		 * One-shot: a boot marker skips it once it has run clean (★P9).
 		 */
 		name: "seat-members",
 		failsHealth: true,
+		doneMarker: "seat-members",
 		run: async () => {
 			const { seatMembers } = await import("$lib/server/sessions/seatMembers")
 			const r = await seatMembers(db)
@@ -311,9 +353,11 @@ export const startupTasks: StartupTask[] = [
 		 * it. One transaction per card set and per book; a unit that fails is
 		 * logged and left, and the task reports it to the launcher's health.
 		 * Lives until the S5 drop.
+		 * One-shot: a boot marker skips it once it has run clean (★P9).
 		 */
 		name: "character-versions",
 		failsHealth: true,
+		doneMarker: "character-versions",
 		run: async () => {
 			const { liftCharacterVersions } = await import(
 				"$lib/server/characters/versionsLift"
@@ -335,9 +379,11 @@ export const startupTasks: StartupTask[] = [
 		 * keeps are on versions). One transaction per card; a card that fails is
 		 * logged and left, and the task reports it to the launcher's health.
 		 * Delete at the RC1 squash, with the attic.
+		 * One-shot: a boot marker skips it once it has run clean (★P9).
 		 */
 		name: "deleted-card-members",
 		failsHealth: true,
+		doneMarker: "deleted-card-members",
 		run: async () => {
 			const { deletedCardMembers } = await import(
 				"$lib/server/cast/deletedCardMembers"
@@ -376,6 +422,20 @@ export const startupTasks: StartupTask[] = [
 	},
 	{
 		/**
+		 * ⏳ A live card-less player seat that holds a cast member and has no
+		 * seat name is given the member's shown name (a move to a person left
+		 * it nameless, and a nameless card-less seat is nobody's to write as).
+		 * One transaction; a second boot writes nothing. After `seat-keys`.
+		 */
+		name: "seat-names",
+		run: async () => {
+			const { seatNames } = await import("$lib/server/sessions/seatNames")
+			const r = await seatNames(db)
+			if (r.named) console.log(`[seat-names] ${r.named} card-less seat(s) given their member's name`)
+		}
+	},
+	{
+		/**
 		 * ⏳ hist-D2, plan `PLAN-history-one-per-date-2026-11-10` item 6:
 		 * each old Dungeon Crawler cairn (a history entry in the session's
 		 * own book) becomes a `deceased` cast version plus a
@@ -385,9 +445,11 @@ export const startupTasks: StartupTask[] = [
 		 * has a base version). One transaction per book; a book that fails
 		 * is logged and left, and the task reports it to the launcher's
 		 * health (`failsHealth`). Delete at the RC1 squash.
+		 * One-shot: a boot marker skips it once it has run clean (★P9).
 		 */
 		name: "dc-cairns",
 		failsHealth: true,
+		doneMarker: "dc-cairns",
 		run: async () => {
 			const { dcCairns } = await import("$lib/server/sessions/dcCairns")
 			const r = await dcCairns(db)
@@ -417,12 +479,77 @@ export const startupTasks: StartupTask[] = [
 		}
 	},
 	{
+		/**
+		 * 🚧 A session with the *Summarize finished scenes* routine and a
+		 * stored Summaries value of Never / On close gets the routine at Off /
+		 * Review, and the stored value is cleared. After `pipelines` (genre
+		 * registrations are projected at boot; only the resolver can say
+		 * whether a session has the routine). A session that fails is logged
+		 * and left, and the task reports it to the launcher's health.
+		 */
+		name: "summaries-to-routine",
+		failsHealth: true,
+		run: async () => {
+			const { summariesToRoutine } = await import("$lib/server/sessions/summariesToRoutine")
+			const r = await summariesToRoutine(db)
+			if (r.converted || r.failed)
+				console.log(`[summaries-to-routine] ${r.converted} of ${r.sessions} session(s) converted`)
+		}
+	},
+	{
 		// Plugins load after every core startup task, so a plugin sees a fully
 		// bootstrapped core. On unless SP_PLUGINS_ENABLED turns it off.
 		name: "plugins",
 		run: async () => {
 			const { bootstrapPlugins } = await import("$lib/server/plugins")
 			await bootstrapPlugins(db)
+		}
+	},
+	{
+		/**
+		 * 🚧 Every lorebook's **Timeline** switch from what it stores
+		 * (`lorebooks/timelinePass.ts`): off only for a book with nothing dated,
+		 * no history entry, no clock, the default calendar, one line, no kit or
+		 * primer, and no session of a story-time (or unresolvable) genre reading
+		 * or owning it. After `plugins`, so plugin genres resolve; a book left
+		 * on stays on. One transaction; one-shot, a boot marker skips it once it
+		 * has run clean, so a person's later switch stands.
+		 */
+		name: "timeline-switch",
+		failsHealth: true,
+		doneMarker: "timeline-switch",
+		run: async () => {
+			const { settleTimelineSwitches } = await import(
+				"$lib/server/lorebooks/timelinePass"
+			)
+			const r = await settleTimelineSwitches(db)
+			console.log(
+				`[timeline-switch] ${r.on} lorebook(s) keep a timeline, ${r.off} do not, ${r.notesCopied} session note book(s) follow their lorebook`
+			)
+		}
+	},
+	{
+		/**
+		 * 🚧 A fork with no fork date on a lorebook that keeps a timeline is
+		 * given the date of the newest thing it already reads from the lines it
+		 * left, their present included (`lorebooks/forkDatesPass.ts`), so it
+		 * reads the same rows on that day; failing that, the day before the
+		 * first dated thing written on the fork itself. A fork with neither is
+		 * left as it is; a book with no timeline is never touched. After
+		 * `timeline-switch`, which settles which books keep a timeline.
+		 * Runs at every start, with no boot marker: a fork left is looked at
+		 * again, and a start with no such fork costs one select. One
+		 * transaction per book; a book that fails is logged and skipped and
+		 * the task then rejects, which the runner logs, and the next start
+		 * retries it. Never `failsHealth`: nothing a lorebook holds may roll an
+		 * update back.
+		 */
+		name: "fork-dates",
+		run: async () => {
+			const { dateDatelessForksAtBoot } = await import(
+				"$lib/server/lorebooks/forkDatesPass"
+			)
+			await dateDatelessForksAtBoot(db)
 		}
 	},
 	{
@@ -601,13 +728,17 @@ export const startupTasks: StartupTask[] = [
  * their data was still sitting untouched in a directory with backups next to
  * it. Recorded here instead, the HTTP server comes up and can explain itself.
  *
- * Only `DatabaseUnopenableError` lands here. Anything else still rejects
- * `appReady` exactly as it did — an unrecognised boot failure is not something
- * to serve a friendly page about.
+ * `DatabaseUnopenableError` lands here as `error`; an `EngineBootRefusal` lands
+ * here as `engine`, the page served instead of opening a database made by
+ * another engine, while a conversion runs, or after one that stopped
+ * (`db/engineConversion`).
+ * Anything else still rejects `appReady` exactly as it did — an unrecognised
+ * boot failure is not something to serve a friendly page about.
  */
 export type DatabaseState =
 	| { ok: true }
 	| { ok: false; error: DatabaseUnopenableError }
+	| { ok: false; engine: EngineBootState }
 
 let databaseState: DatabaseState = { ok: true }
 
@@ -639,6 +770,11 @@ async function runStartupTasks(): Promise<void> {
 	try {
 		await dbReady
 	} catch (error) {
+		if (isEngineBootRefusal(error)) {
+			databaseState = { ok: false, engine: error.state }
+			console.error(describeEngineBootState(error.state))
+			return
+		}
 		if (!isDatabaseUnopenableError(error)) throw error
 		databaseState = { ok: false, error }
 		console.error(describeDatabaseUnopenable(error))
@@ -647,15 +783,55 @@ async function runStartupTasks(): Promise<void> {
 		// named in each.
 		return
 	}
-	for (const task of startupTasks) {
+	// The 0.5 data conversion is the `attic` task and the attic wiring that runs
+	// at the end of the `pipelines` task. The attic exists exactly while that
+	// conversion has work left, so its presence is what lists the step.
+	// A failed look only costs the step's display, never the start.
+	const oldData = await import("$lib/server/attic")
+		.then(({ atticExists }) => atticExists(db))
+		.catch(() => false)
+	const lastOldDataTask = startupTasks.findIndex(
+		(task) => task.name === "pipelines"
+	)
+	const finishTasks = oldData
+		? startupTasks.length - (lastOldDataTask + 1)
+		: startupTasks.length
+	if (oldData) {
+		listStartupStep("old-data")
+		startStartupStep("old-data")
+	} else {
+		startStartupStep("finish")
+		setStartupStepProgress("finish", 0, finishTasks)
+	}
+	let finishDone = 0
+	for (const [position, task] of startupTasks.entries()) {
 		try {
-			await task.run()
+			await (task.doneMarker
+				? runWithBootMarker(db, {
+						name: task.name,
+						doneMarker: task.doneMarker,
+						run: task.run
+					})
+				: task.run())
 		} catch (err) {
 			if (task.critical || task.failsHealth) startupFailures.push(task.name)
-			if (task.critical) throw err
+			if (task.critical) {
+				endStartupProgress("failed")
+				throw err
+			}
 			console.warn(`[${task.name}] startup task failed:`, err)
 		}
+		if (oldData && position === lastOldDataTask) {
+			finishStartupStep("old-data")
+			startStartupStep("finish")
+			setStartupStepProgress("finish", 0, finishTasks)
+		} else if (!oldData || position > lastOldDataTask) {
+			finishDone += 1
+			setStartupStepProgress("finish", finishDone, finishTasks)
+		}
 	}
+	finishStartupStep("finish")
+	endStartupProgress("ok")
 }
 
 /**
@@ -775,4 +951,73 @@ export async function restartAfterRecovery(): Promise<RecoveryRestart> {
 	}
 
 	return { ok: true }
+}
+
+/**
+ * Try again, from the failed engine page (owner ruling PG7: "The page has a
+ * "Try again" button; nothing retries by itself.").
+ *
+ * Resolves as soon as the new attempt has started; by then
+ * `activeEngineConversion()` is set for a conversion, or a swap was resumed
+ * synchronously. The rest continues in the background and lands in
+ * `databaseState`. `started: false` when the state is not the engine `failed`
+ * state, when a conversion is already running, and in dev without the switch.
+ */
+export async function retryEngineConversion(): Promise<{ started: boolean }> {
+	const before = databaseState
+	if (before.ok || !("engine" in before) || before.engine.kind !== "failed") {
+		return { started: false }
+	}
+	const failedBefore = before.engine
+
+	const { beginEngineConversionRetry } = await import("$lib/server/db")
+	if (!beginEngineConversionRetry()) return { started: false }
+
+	const converting = activeEngineConversion()
+	if (converting) databaseState = { ok: false, engine: converting }
+
+	void finishEngineRetry(failedBefore)
+	return { started: true }
+}
+
+/** The background half of Try again: what `runStartupTasks()` and `restartAfterRecovery()` do, for the new `dbReady`. */
+async function finishEngineRetry(
+	failedBefore: Extract<EngineBootState, { kind: "failed" }>
+): Promise<void> {
+	try {
+		await dbReady
+	} catch (error) {
+		if (isEngineBootRefusal(error)) {
+			databaseState = { ok: false, engine: error.state }
+			console.error(describeEngineBootState(error.state))
+		} else if (isDatabaseUnopenableError(error)) {
+			databaseState = { ok: false, error }
+			console.error(describeDatabaseUnopenable(error))
+		} else {
+			console.error("[db] The conversion stopped unexpectedly:", error)
+			databaseState = {
+				ok: false,
+				engine: {
+					...failedBefore,
+					reason: "the conversion stopped unexpectedly"
+				}
+			}
+		}
+		return
+	}
+
+	databaseState = { ok: true }
+	appReady = runStartupTasks()
+	try {
+		await appReady
+		const { attachSocketServerAfterRecovery } = await import(
+			"$lib/server/sockets/loadSockets.server"
+		)
+		await attachSocketServerAfterRecovery()
+	} catch (error) {
+		console.warn(
+			"[db] The database was converted, but bringing the app up failed — restart Serene Pub:",
+			error
+		)
+	}
 }

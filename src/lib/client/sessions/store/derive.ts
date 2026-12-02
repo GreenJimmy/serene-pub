@@ -16,9 +16,10 @@ export function sessionBookOf(
 /** 🚧 Back · Forward · Regenerate's state — the ONE computation (audit R4/D8): `rewindStateWith(record, rows)`; null without a record. */
 export function rewindOf(
 	record: SessionRecord | undefined,
-	rows: readonly SessionMessageRecord[]
+	rows: readonly SessionMessageRecord[],
+	channel?: string
 ): RewindState | null {
-	return record ? rewindStateWith(record, rows) : null
+	return record ? rewindStateWith(record, rows, channel) : null
 }
 
 /** 🚧 The session is busy, as every press reads it: its newest held row is generating, or a run the host's door waits on is
@@ -29,6 +30,13 @@ export function generatingOf(
 	runs: readonly SessionRunRecord[]
 ): boolean {
 	return !!rows.at(-1)?.isGenerating || runs.some((r) => r.kind === "reply" || r.kind === "action")
+}
+
+/** 🚧 The names of the routine runs showing as running, in the store's order — names only, never a run id. */
+export function runningRoutineNamesOf(runs: readonly SessionRunRecord[]): string[] {
+	const names: string[] = []
+	for (const r of runs) if (r.kind === "routine" && r.routine) names.push(r.routine.name)
+	return names
 }
 
 /** 🚧 The book lock as the page reads it: the server's word (`lorebookFixed`), or a held line that is not a greeting. */

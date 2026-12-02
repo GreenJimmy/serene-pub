@@ -31,17 +31,20 @@ import * as schema from "$lib/server/db/schema"
 import type { CharacterProfileField } from "$lib/shared/characters/profile"
 import {
 	compareDates,
+	formatDate,
 	type StoryClock,
 	type StoryDate
 } from "$lib/shared/lorebooks/storyDate"
 import {
 	amendmentDateProblem,
+	amendmentDecayProblem,
 	NEVER_AMENDED,
 	type AsOf
 } from "$lib/shared/lorebooks/amendments"
 import { appearancesOf } from "$lib/shared/lorebooks/presence"
 import type { Handler } from "$lib/shared/events"
-import { refusable } from "./refusable"
+import { askerOf, refusable } from "./refusable"
+import { isFailedQuery } from "$lib/server/db/errors"
 import {
 	amendmentPatternLayers,
 	assertDeclaredFields,
@@ -52,7 +55,12 @@ import {
 	withEverythingFiledUnder
 } from "$lib/server/utils/lorebookEntries"
 import type { KeyList } from "$lib/server/pipelines/ranking/signals"
-import { verifyBindingTargetAccess, versionOnlyProblem } from "./lorebooks"
+import {
+	relistBindings,
+	verifyBindingTargetAccess,
+	versionOnlyProblem
+} from "./lorebooks"
+import { checkSessionAccess } from "$lib/server/utils/sessionAccess"
 import { cardTakenBy, memberOfCard } from "$lib/server/utils/castMemberCards"
 import { parseRetoldFlags } from "$lib/shared/lorebooks/retold"
 import {
@@ -66,10 +74,13 @@ import {
 	ensureCardVersion,
 	isBaseVersion,
 	memberProfileOf,
+	memoryCharactersOf,
+	moveMemoriesOffLine,
 	reparentCastVersions,
 	updateCastVersion,
 	writeCastVersion,
-	type CastVersionChanges
+	type CastVersionChanges,
+	type VersionRedline
 } from "$lib/server/characters/versions"
 import { castVersionsInForce } from "$lib/server/cast/memberAsRead"
 import {
@@ -84,7 +95,12 @@ import {
 	keepHistoryForForks,
 	type KeptHistory
 } from "$lib/server/utils/forkHistory"
-import { relistEntries } from "./entries"
+import { earmarkNotice, earmarkedKeys, relistEntries } from "./entries"
+import {
+	assertAtOrAfterBeginning,
+	ownChangeAt,
+	writeEntryVersion
+} from "$lib/server/lorebooks/entryVersions"
 import { sceneListByLorebookHandler } from "./scenes"
 import { narrativeGraphListHandler } from "./narrativeGraph"
 import { lineOfBook } from "$lib/server/state/reading"
@@ -94,7 +110,9 @@ import {
 	clockColumns,
 	clockOf,
 	clockProblem,
-	lockBookCalendar
+	forkDateFor,
+	lockBookCalendar,
+	NEW_LINE_NEEDS_DATE_SENTENCE
 } from "$lib/server/state/storyTime"
 import { deletePlaceStats } from "$lib/server/state/lorebookState"
 import {
@@ -116,7 +134,17 @@ import {
 	assertReadableBook
 } from "$lib/server/utils/ownedBook"
 import { enqueueLorebookAnnotation } from "$lib/server/annotations/queue"
-import { bookLinesReply } from "./lorebookStoryTime"
+import { bookLinesReply, memoryOfLines } from "./lorebookStoryTime"
+import {
+	castMemoryOf,
+	castMemoryRefusal,
+	type CastMemory
+} from "$lib/shared/lorebooks/castMemory"
+import {
+	moveEntriesDownTheTree,
+	NOTES_REFUSAL,
+	sessionsOnLines
+} from "$lib/server/lorebooks/moveDownTheTree"
 import { tellMemberSessions } from "$lib/server/sessions/memberSessions"
 
 const iso = (d: Date | null | undefined) =>
@@ -341,6 +369,28 @@ export async function buildAmendmentsList(
 			.where(eq(schema.lorebookBranches.lorebookId, lorebookId))
 	])
 	const cards = await parentCardsOf(db, versions)
+	// A session is named only to someone who may open it: one access check
+	// per distinct session, one query for the names.
+	const sessionIds = [
+		...new Set(
+			versions
+				.map((v) => v.sourceSessionId)
+				.filter((id): id is number => id != null)
+		)
+	]
+	const sessionName = new Map<number, string>()
+	if (sessionIds.length) {
+		const named = await db
+			.select({ id: schema.sessions.id, name: schema.sessions.name })
+			.from(schema.sessions)
+			.where(inArray(schema.sessions.id, sessionIds))
+		for (const row of named) {
+			const name = row.name?.trim()
+			if (name && (await checkSessionAccess(row.id, userId)).hasAccess)
+				sessionName.set(row.id, name)
+		}
+	}
+	const memoryOf = await memoryOfLines(db, branches)
 	const byMember = new Map<number, VersionRow[]>()
 	for (const v of versions) {
 		const list = byMember.get(v.castMemberId!) ?? []
@@ -394,6 +444,13 @@ export async function buildAmendmentsList(
 					columnsOfVersion(prev, cards, v.parentVersionId != null)
 				),
 				columns,
+				memory: castMemoryOf(v),
+				writeOrder: v.writeOrder,
+				sourceSessionId: v.sourceSessionId ?? null,
+				sourceSessionName:
+					v.sourceSessionId != null
+						? (sessionName.get(v.sourceSessionId) ?? null)
+						: null,
 				historyEntryId: v.historyEntryId ?? null,
 				// The personal axis: a change dated against her life applies
 				// only to appearances at or past this point (design §4d).
@@ -422,7 +479,8 @@ export async function buildAmendmentsList(
 			forkedFromBranchId: b.forkedFromBranchId ?? null,
 			forkYear: b.forkYear ?? null,
 			forkMonth: b.forkMonth ?? null,
-			forkDay: b.forkDay ?? null
+			forkDay: b.forkDay ?? null,
+			...memoryOf(b.id)
 		}))
 	}
 }
@@ -480,6 +538,12 @@ export async function cardMemberAt(
 		 * the resolver and the presences cut the same way (finding #39).
 		 */
 		at?: AsOf
+		/**
+		 * The reading's `timelineOff`: the lorebook keeps no timeline, so
+		 * dated presences are ignored and the member stands once, at no
+		 * point of her life (as a member with no presences).
+		 */
+		timelineOff: boolean
 	}
 ): Promise<{
 	member: Record<string, unknown>
@@ -500,10 +564,12 @@ export async function cardMemberAt(
 	})
 	if (!member) return null
 
-	const presenceRows = await dbOrTx
-		.select()
-		.from(schema.castPresences)
-		.where(eq(schema.castPresences.lorebookBindingId, member.id))
+	const presenceRows = params.timelineOff
+		? []
+		: await dbOrTx
+				.select()
+				.from(schema.castPresences)
+				.where(eq(schema.castPresences.lorebookBindingId, member.id))
 	const presences = presenceRows.map((p) => ({
 		id: p.id,
 		castId: p.lorebookBindingId,
@@ -620,6 +686,99 @@ function assertDate(params: {
 	if (day != null && !Number.isInteger(day))
 		throw new Error("That day is not a number.")
 	return { year, month, day }
+}
+
+/** A Memory date off the wire: whole numbers, a month and day only as given. A year that is no number is left as it is, for `castMemoryRefusal` to say. */
+function memoryDateOf(date: unknown): StoryDate {
+	const d = (date ?? {}) as { year?: unknown; month?: unknown; day?: unknown }
+	const part = (v: unknown) =>
+		v == null || v === "" ? null : Number.isInteger(Number(v)) ? Number(v) : NaN
+	return {
+		year: d.year == null || d.year === "" ? NaN : Number(d.year),
+		month: part(d.month),
+		day: part(d.day)
+	}
+}
+
+/** A Memory value that is refused in words: an answer to the asker, never a fault. */
+class MemoryRefusal extends Error {}
+
+/**
+ * The Memory a cast-version save carries, checked in words before anything is
+ * written: the whole Memory (the row's, the save's keys over it) through
+ * `castMemoryRefusal`; a line that is a line of the lorebook the member belongs
+ * to (an overlay row in a session's notes stands for a member of the attached
+ * lorebook, so that lorebook); each date landing on that lorebook's calendar.
+ * Answers the keys the save carries, for `updateCastVersion`.
+ */
+async function checkedMemory(
+	tx: Db,
+	row: VersionRow,
+	wire: Partial<CastMemory>
+): Promise<Partial<CastMemory>> {
+	const carried: Partial<CastMemory> = {}
+	if (wire.remembersAsOf !== undefined)
+		carried.remembersAsOf = wire.remembersAsOf
+			? {
+					branchId:
+						wire.remembersAsOf.branchId == null
+							? null
+							: Number(wire.remembersAsOf.branchId),
+					date: memoryDateOf(wire.remembersAsOf.date)
+				}
+			: null
+	if (wire.nothingBefore !== undefined)
+		carried.nothingBefore = wire.nothingBefore
+			? memoryDateOf(wire.nothingBefore)
+			: null
+	const refusal = castMemoryRefusal({ ...castMemoryOf(row), ...carried })
+	if (refusal) throw new MemoryRefusal(refusal)
+	const bar = carried.nothingBefore
+	if (bar && !Number.isFinite(bar.year))
+		throw new MemoryRefusal("Nothing before needs a date: a year at least.")
+
+	const [member] = await tx
+		.select({
+			lorebookId: schema.lorebookBindings.lorebookId,
+			overlayOf: schema.lorebookBindings.overlayOf
+		})
+		.from(schema.lorebookBindings)
+		.where(eq(schema.lorebookBindings.id, row.castMemberId!))
+		.limit(1)
+	let bookId = member?.lorebookId ?? row.lorebookId!
+	if (member?.overlayOf != null) {
+		const [stands] = await tx
+			.select({ lorebookId: schema.lorebookBindings.lorebookId })
+			.from(schema.lorebookBindings)
+			.where(eq(schema.lorebookBindings.id, member.overlayOf))
+			.limit(1)
+		if (stands) bookId = stands.lorebookId
+	}
+	const as = carried.remembersAsOf
+	if (as?.branchId != null) {
+		const [line] = await tx
+			.select({ id: schema.lorebookBranches.id })
+			.from(schema.lorebookBranches)
+			.where(
+				and(
+					eq(schema.lorebookBranches.id, as.branchId),
+					eq(schema.lorebookBranches.lorebookId, bookId)
+				)
+			)
+			.limit(1)
+		if (!line)
+			throw new MemoryRefusal("That line is not a line of this lorebook.")
+	}
+	try {
+		if (as) await assertDateLands(tx, bookId, as.date, "Remembers as of")
+		if (bar) await assertDateLands(tx, bookId, bar, "Nothing before")
+	} catch (e) {
+		// The calendar's sentence is an answer; a failed query or a bug is not.
+		if (isFailedQuery(e) || !(e instanceof Error) || e.constructor !== Error)
+			throw e
+		throw new MemoryRefusal(e.message)
+	}
+	return carried
 }
 
 /** The entry an overlay amends, and the line its amendment is on. */
@@ -951,6 +1110,9 @@ async function cleanFields(
 		const dated =
 			subject.kind === "entry" ? amendmentDateProblem(raw as Record<string, unknown>) : null
 		if (dated) throw new Error(dated)
+		const decay =
+			subject.kind === "entry" ? amendmentDecayProblem(raw as Record<string, unknown>) : null
+		if (decay) throw new Error(decay)
 		for (const [key, value] of Object.entries(raw as Record<string, unknown>))
 			if (!NEVER_AMENDED.has(key)) fields[key] = value
 	}
@@ -1237,7 +1399,8 @@ async function writeToLaterVersions(
 	written: VersionRow,
 	changes: CastVersionChanges,
 	writtenBy: string,
-	apply: boolean
+	apply: boolean,
+	redline: VersionRedline
 ): Promise<LaterVersions> {
 	const out: LaterVersions = { changed: 0, kept: 0 }
 	const follows = Object.values(changes).some(isFollow)
@@ -1264,6 +1427,7 @@ async function writeToLaterVersions(
 			member: written.castMemberId!,
 			changes,
 			writtenBy,
+			redline,
 			at: {
 				branchId: v.branchId ?? null,
 				date: dateOfVersion(v),
@@ -1348,10 +1512,12 @@ async function writeCastChange(
 	if (!changes && !cardChange) throw new Error(NOTHING_A_MEMBER_HAS)
 
 	const writtenBy = `user:${userId}`
+	const person: VersionRedline = { by: { userId }, cause: "save" }
 	const { version } = await writeCastVersion(tx, {
 		member: subject.memberId,
 		changes: changes ?? { nodeState: after.nodeState },
 		writtenBy,
+		redline: person,
 		at: {
 			branchId: at.branchId,
 			date: at.date,
@@ -1379,7 +1545,8 @@ async function writeCastChange(
 		version,
 		changes ?? {},
 		writtenBy,
-		changeLater && changes != null
+		changeLater && changes != null,
+		person
 	)
 }
 
@@ -1396,7 +1563,8 @@ async function rewriteCastChange(
 	fields: Record<string, unknown> | undefined,
 	userId: number,
 	changeLater: boolean,
-	place?: StoryDate
+	place?: StoryDate,
+	memory?: Partial<CastMemory>
 ): Promise<LaterVersions> {
 	const placed = place
 		? {
@@ -1407,6 +1575,7 @@ async function rewriteCastChange(
 			}
 		: undefined
 	const writtenBy = `user:${userId}`
+	const person: VersionRedline = { by: { userId }, cause: "save" }
 	const around = place
 		? await cardChangeAround(tx, row, subject.lorebookId)
 		: undefined
@@ -1450,7 +1619,12 @@ async function rewriteCastChange(
 			})
 	}
 	if (!fields) {
-		const moved = await updateCastVersion(tx, row.id, { place: placed })
+		const moved = await updateCastVersion(
+			tx,
+			row.id,
+			{ place: placed, memory },
+			{ redline: person }
+		)
 		await moveSwitch(moved)
 		return { changed: 0, kept: 0 }
 	}
@@ -1480,14 +1654,17 @@ async function rewriteCastChange(
 	let changes = castChangesOfMemberEdit(before, after, newCard)
 	if (changes && cardChange && before.characterId == null)
 		changes = withoutFollows(changes)
-	if (!changes && !cardChange && !placed) throw new Error("Nothing to change.")
+	if (!changes && !cardChange && !placed && !memory)
+		throw new Error("Nothing to change.")
 
 	let version = row
-	if (changes || placed)
-		version = await updateCastVersion(tx, row.id, {
-			changes: changes ?? undefined,
-			place: placed
-		})
+	if (changes || placed || memory)
+		version = await updateCastVersion(
+			tx,
+			row.id,
+			{ changes: changes ?? undefined, place: placed, memory },
+			{ redline: person }
+		)
 	if (placed) await moveSwitch(version)
 	if (cardChange) {
 		const around = await cardChangeAround(tx, version, subject.lorebookId)
@@ -1512,15 +1689,17 @@ async function rewriteCastChange(
 		version,
 		changes ?? {},
 		writtenBy,
-		changeLater && changes != null
+		changeLater && changes != null,
+		person
 	)
 }
 
-/** One version of a member of this book that is a change, not the member's base; refused in the usual words when it is not. */
+/** One version of a member of this book that is a change, not the member's base (unless `allowBase`: a Memory-only save); refused in the usual words when it is not. */
 async function castChangeInBook(
 	h: Db,
 	id: number,
-	lorebookId: number
+	lorebookId: number,
+	allowBase = false
 ): Promise<VersionRow> {
 	const V = schema.characterVersions
 	const [row] = await h
@@ -1535,7 +1714,7 @@ async function castChangeInBook(
 			)
 		)
 		.limit(1)
-	if (!row || isBaseVersion(row))
+	if (!row || (!allowBase && isBaseVersion(row)))
 		throw new Error("That amendment is not in this lorebook.")
 	return row
 }
@@ -1555,6 +1734,18 @@ export const amendmentsListHandler: Handler<
 	},
 	"The book's amendments could not be read."
 )
+
+/** A dated change to an entry's name, content or typed field waits while a live run earmarks the entry. */
+async function assertNotEarmarked(
+	entryId: number,
+	typeId: string,
+	fields: Record<string, unknown>,
+	userId: number
+): Promise<void> {
+	if (!earmarkedKeys(typeId, fields).length) return
+	const notice = await earmarkNotice(entryId, userId)
+	if (notice) throw new Error(notice)
+}
 
 export const amendmentsCreateHandler: Handler<
 	Sockets.Amendments.Create.Params,
@@ -1620,18 +1811,41 @@ export const amendmentsCreateHandler: Handler<
 				line: branchId ?? entry.branchId ?? null
 			}
 			const fields = await cleanFields(params.fields, subject, userId)
+			await assertNotEarmarked(entry.id, entry.typeId, fields, userId)
 			await writeDated(async (tx) => {
 				await assertOverlayAnchor(tx, subject, fields)
-				await tx.insert(schema.entryAmendments).values({
+				const written = await writeEntryVersion(tx, {
 					lorebookId: params.lorebookId,
 					entryId: entry.id,
 					branchId,
-					year,
-					month,
-					day,
+					date: { year, month, day },
 					fields,
 					historyEntryId
 				})
+				if (written.kind === "merged") {
+					const { recordRedline } = await import("$lib/server/lorebooks/redlines")
+					await recordRedline(tx as unknown as Db, {
+						entryId: entry.id,
+						amendmentId: written.id,
+						before: written.before,
+						after: written.after,
+						keys: [
+							...new Set([
+								...Object.keys(written.before),
+								...Object.keys(written.after)
+							])
+						],
+						cause: "save",
+						by: { userId }
+					})
+					// A person's write on the version turns the session's record of it kept.
+					const { markImprintsKept } = await import("$lib/server/lorebooks/imprints")
+					await markImprintsKept(tx as unknown as Db, {
+						subjectKind: "version",
+						subjectId: written.id,
+						fields: Object.keys(fields)
+					})
+				}
 			})
 		} else {
 			// ⚠ The member must be IN this book, exactly as an entry must be.
@@ -1689,16 +1903,17 @@ export const amendmentsCreateHandler: Handler<
 	"That amendment could not be saved."
 )
 
-export const amendmentsUpdateHandler: Handler<
-	Sockets.Amendments.Update.Params,
-	Sockets.Amendments.Update.Response
-> = refusable(
-	"amendments:update",
-	async (
-		socket,
-		params: Sockets.Amendments.Update.Params,
-		emitToUser
-	) => {
+/**
+ * `amendments:update`'s whole body. A dated change's `fields` edit keeps its
+ * before and after in the entry's edit history, with `cause` (`restore` when
+ * Restore of an edit-history row calls it).
+ */
+export async function updateAmendment(
+	socket: any,
+	params: Sockets.Amendments.Update.Params,
+	emitToUser: (event: string, data: any) => void,
+	cause: "save" | "restore"
+): Promise<Sockets.Amendments.Update.Response> {
 		const userId = socket.user!.id
 		const book = await assertOwnedBook(db, userId, params.lorebookId)
 		const primerProblem = await primerRowEditProblem(db, book.id)
@@ -1707,7 +1922,19 @@ export const amendmentsUpdateHandler: Handler<
 		if (params.subject !== "entry") {
 			// A cast change is a cast version: `id` is the version's. ⚠ Scoped by
 			// lorebook as well as id, as an entry amendment is.
-			const row = await castChangeInBook(db, params.id, params.lorebookId)
+			// The member's base version is writable for its Memory alone.
+			const memoryOnly =
+				!!params.memory &&
+				params.fields === undefined &&
+				params.year === undefined &&
+				params.month === undefined &&
+				params.day === undefined
+			const row = await castChangeInBook(
+				db,
+				params.id,
+				params.lorebookId,
+				memoryOnly
+			)
 			// A re-date is merged over the stored date as an entry's is: a
 			// year-only patch keeps the month and day, clearing the month
 			// clears the day. The version keeps its line, life point and
@@ -1738,7 +1965,7 @@ export const amendmentsUpdateHandler: Handler<
 				)
 					place = merged
 			}
-			if (params.fields === undefined && !place)
+			if (params.fields === undefined && !place && !params.memory)
 				throw new Error("Nothing to change.")
 
 			const subject: CastSubject = {
@@ -1754,6 +1981,10 @@ export const amendmentsUpdateHandler: Handler<
 			const laterVersions = await db.transaction(async (tx) => {
 				await lockBookCalendar(tx, params.lorebookId)
 				if (place) await assertDateLands(tx, params.lorebookId, place)
+				// A person may set a Memory on a locked member: the lock stops runs only.
+				const memory = params.memory
+					? await checkedMemory(tx, row, params.memory)
+					: undefined
 				if (fields) await assertCardFree(tx, subject, fields)
 				return rewriteCastChange(
 					tx,
@@ -1762,7 +1993,8 @@ export const amendmentsUpdateHandler: Handler<
 					fields,
 					userId,
 					params.changeLaterVersions === true,
-					place
+					place,
+					memory
 				)
 			})
 			await tellMemberSessions(socket.io, db, params.lorebookId, row.castMemberId!)
@@ -1770,6 +2002,8 @@ export const amendmentsUpdateHandler: Handler<
 			const res = await buildAmendmentsList(userId, params.lorebookId)
 			const reply = { ...res, laterVersions }
 			emitToUser("amendments:list", reply)
+			if (isBaseVersion(row))
+				await relistBindings(socket, params.lorebookId, emitToUser)
 			return reply
 		}
 
@@ -1836,6 +2070,12 @@ export const amendmentsUpdateHandler: Handler<
 				amendmentId: params.id
 			}
 			patch.fields = await cleanFields(params.fields, subject, userId)
+			await assertNotEarmarked(
+				row.entryId,
+				row.typeId,
+				patch.fields as Record<string, unknown>,
+				userId
+			)
 		}
 		if (!Object.keys(patch).length) throw new Error("Nothing to change.")
 
@@ -1843,17 +2083,78 @@ export const amendmentsUpdateHandler: Handler<
 		// transaction under the book's lock (`lockBookCalendar`, A18(d)).
 		await db.transaction(async (tx) => {
 			await lockBookCalendar(tx, params.lorebookId)
-			if ("year" in patch)
+			if ("year" in patch) {
 				await assertDateLands(tx, params.lorebookId, patch as unknown as StoryDate)
+				const [owner] = await tx
+					.select({ entryId: table.entryId })
+					.from(table)
+					.where(eq(table.id, params.id))
+					.limit(1)
+				if (owner)
+					await assertAtOrAfterBeginning(
+						tx,
+						params.lorebookId,
+						owner.entryId,
+						patch as unknown as StoryDate
+					)
+				// One change per entry, line and date: a move onto a taken date is refused.
+				const [moving] = await tx
+					.select({ entryId: table.entryId, branchId: table.branchId })
+					.from(table)
+					.where(eq(table.id, params.id))
+					.limit(1)
+				if (moving) {
+					const clash = await ownChangeAt(tx, {
+						entryId: moving.entryId,
+						branchId: moving.branchId,
+						date: patch as unknown as StoryDate,
+						exceptId: params.id
+					})
+					if (clash) {
+						const calendar = await bookCalendarOf(tx, params.lorebookId)
+						throw new Error(
+							`This entry already has a version dated ${formatDate(patch as unknown as StoryDate, calendar)} on this line. Pick another date, or change that version instead.`
+						)
+					}
+				}
+			}
 			await assertOverlayAnchor(
 				tx,
 				subject,
 				patch.fields as Record<string, unknown> | undefined
 			)
+			const [kept] = subject || "year" in patch
+				? await tx.select({ fields: table.fields }).from(table).where(eq(table.id, params.id)).limit(1)
+				: []
 			await tx
 				.update(table)
 				.set(patch)
 				.where(and(eq(table.id, params.id), eq(table.lorebookId, params.lorebookId)))
+			if (subject && patch.fields) {
+				const before = (kept?.fields ?? {}) as Record<string, unknown>
+				const after = patch.fields as Record<string, unknown>
+				const { recordRedline } = await import("$lib/server/lorebooks/redlines")
+				await recordRedline(tx as unknown as Db, {
+					entryId: subject.entryId,
+					amendmentId: params.id,
+					before,
+					after,
+					keys: [...new Set([...Object.keys(before), ...Object.keys(after)])],
+					cause,
+					by: { userId }
+				})
+			}
+			// A person's edit of the version turns the session's record of it kept: the fields edited, and all of them on a re-date.
+			if (subject || "year" in patch) {
+				const stored = Object.keys((kept?.fields ?? {}) as Record<string, unknown>)
+				const edited = patch.fields ? Object.keys(patch.fields as Record<string, unknown>) : []
+				const { markImprintsKept } = await import("$lib/server/lorebooks/imprints")
+				await markImprintsKept(tx as unknown as Db, {
+					subjectKind: "version",
+					subjectId: params.id,
+					fields: [...new Set([...(patch.fields ? stored : []), ...edited, ...("year" in patch ? stored : [])])]
+				})
+			}
 		})
 
 		// The book's vocabulary reads amended names (plan C1): an amendment
@@ -1862,8 +2163,27 @@ export const amendmentsUpdateHandler: Handler<
 		const res = await buildAmendmentsList(userId, params.lorebookId)
 		emitToUser("amendments:list", res)
 		return res
+}
+
+export const amendmentsUpdateHandler: Handler<
+	Sockets.Amendments.Update.Params,
+	Sockets.Amendments.Update.Response
+> = refusable(
+	"amendments:update",
+	async (socket, params: Sockets.Amendments.Update.Params, emitToUser) => {
+		try {
+			return await updateAmendment(socket, params, emitToUser, "save")
+		} catch (e) {
+			if (!(e instanceof MemoryRefusal)) throw e
+			// Answered to the asker with the sentence; nothing was written.
+			const refusal = { ...askerOf(params), error: e.message }
+			emitToUser("amendments:update:error", refusal)
+			return refusal as never
+		}
 	},
-	"That amendment could not be saved."
+	"That amendment could not be saved.",
+	undefined,
+	askerOf
 )
 
 export const amendmentsDeleteHandler: Handler<
@@ -1919,11 +2239,25 @@ export const amendmentsDeleteHandler: Handler<
 			})
 		} else {
 			const table = schema.entryAmendments
-			const gone = await db
-				.delete(table)
+			const gone = await db.transaction(async (tx) => {
 				// A held amendment is one session's own change: never deleted from the lorebook's screen.
-				.where(and(eq(table.id, params.id), eq(table.lorebookId, params.lorebookId), isNull(table.base)))
-				.returning({ id: table.id })
+				const removed = await tx
+					.delete(table)
+					.where(and(eq(table.id, params.id), eq(table.lorebookId, params.lorebookId), isNull(table.base)))
+					.returning({ id: table.id })
+				// A deleted version takes its per-turn records with it: a record with no row is dropped anyway.
+				if (removed.length) {
+					await tx
+						.delete(schema.loreImprints)
+						.where(
+							and(
+								eq(schema.loreImprints.subjectKind, "version"),
+								eq(schema.loreImprints.subjectId, params.id)
+							)
+						)
+				}
+				return removed
+			})
 			// A delete that found nothing is not a success: an id from another
 			// book, or one already gone.
 			if (!gone.length) throw new Error("That amendment is not in this lorebook.")
@@ -1984,7 +2318,9 @@ export const amendmentsForkHandler: Handler<
 		if (clash)
 			throw new Error(`This book already has a line called ${name}.`)
 
-		// A fork date is optional, but a partial one still has to be a date.
+		// A fork date is optional only on a lorebook with no timeline (the
+		// transaction below refuses its absence on a dated one); a partial one is
+		// never a date.
 		const dated =
 			params.forkYear == null
 				? { year: null, month: null, day: null }
@@ -1998,6 +2334,14 @@ export const amendmentsForkHandler: Handler<
 		// A18(d)), as every dated write is.
 		await db.transaction(async (tx) => {
 			await lockBookCalendar(tx, params.lorebookId)
+			// A lorebook that keeps a timeline starts every new line at a date.
+			const fork = await forkDateFor(tx, {
+				lorebookId: params.lorebookId,
+				branchId: from,
+				moment: dated.year != null ? (dated as StoryDate) : null
+			})
+			if (fork.cause !== "undated" && fork.cause !== "moment")
+				throw new Error(NEW_LINE_NEEDS_DATE_SENTENCE)
 			if (dated.year != null)
 				await assertDateLands(tx, params.lorebookId, dated as StoryDate, "The fork date")
 			await tx.insert(schema.lorebookBranches).values({
@@ -2112,7 +2456,14 @@ export const amendmentsDeleteBranchHandler: Handler<
 		// history entry written on this one; the cascade un-dates it
 		// (`set null`), and a link standing twice would fail the delete — so
 		// those fold first, in the delete's transaction.
-		const { movedSessions, rereadSessions, kept } = await db.transaction(
+		//
+		// A cast version's Memory on it (*Remembers as of*, keyed on that
+		// line column alone, so a session's overlay row naming the line is
+		// found too) moves to the same surviving line, and a date later than
+		// the fork date goes back to it (`memoryOffDeletedLine`); *Nothing
+		// before* is clamped with it. A version written ON the line goes with
+		// it and is not counted.
+		const { movedSessions, rereadSessions, kept, memoryCharactersMoved } = await db.transaction(
 			async (tx) => {
 				// Locked, so no fork can leave one of these lines mid-delete.
 				const lines = await tx
@@ -2194,6 +2545,8 @@ export const amendmentsDeleteBranchHandler: Handler<
 						.set(clockColumns(clock))
 						.where(eq(schema.sessions.id, sessionId))
 
+				const memoriesMoved = await moveMemoriesOffLine(tx, deleted, movedTo)
+
 				// Read after the forks kept their history entries: what is
 				// still on the line now is what goes with it.
 				const onLine = await tx
@@ -2225,7 +2578,8 @@ export const amendmentsDeleteBranchHandler: Handler<
 						clockMoved: clockMoved.has(s.id)
 					})),
 					rereadSessions: reread.map((s) => s.id),
-					kept
+					kept,
+					memoryCharactersMoved: memoryCharactersOf(memoriesMoved)
 				}
 			}
 		)
@@ -2240,9 +2594,84 @@ export const amendmentsDeleteBranchHandler: Handler<
 		const io = (socket as any).io
 		await announceSessionsMoved(io, movedSessions, userId)
 		await announceReadingMoved(io, rereadSessions)
-		return res
+		return { ...res, memoryCharactersMoved }
 	},
 	"The line could not be deleted."
+)
+
+/**
+ * Move entries down the tree: from the line they are on to a line it was
+ * forked from, for good (only `lorebook_entries.branch_id` changes; the rule
+ * is `$lib/shared/lorebooks/moveDownTheTree`). The lorebook owner's alone;
+ * never a session's notes or a provided book. The refusal is said inside the
+ * move dialog.
+ */
+export const amendmentsMoveDownTheTreeHandler: Handler<
+	Sockets.Amendments.MoveDownTheTree.Params,
+	Sockets.Amendments.MoveDownTheTree.Response
+> = refusable(
+	"amendments:moveDownTheTree",
+	async (
+		socket,
+		params: Sockets.Amendments.MoveDownTheTree.Params,
+		emitToUser
+	) => {
+		const userId = socket.user!.id
+		const book = await assertOwnedBook(db, userId, params.lorebookId)
+		const [own] = await db
+			.select({ sessionId: schema.lorebooks.sessionId })
+			.from(schema.lorebooks)
+			.where(eq(schema.lorebooks.id, book.id))
+			.limit(1)
+		if (own?.sessionId != null) throw new Error(NOTES_REFUSAL)
+		const primerProblem = await primerRowEditProblem(db, book.id)
+		if (primerProblem) throw new Error(primerProblem)
+
+		const asked = params.entryIds as unknown
+		const target = params.branchId as unknown
+		if (
+			!Array.isArray(asked) ||
+			asked.length === 0 ||
+			!asked.every((id) => Number.isInteger(id)) ||
+			!(target === null || Number.isInteger(target))
+		)
+			throw new Error(
+				"Choose the entries to move and the line to move them to."
+			)
+		const entryIds = [...new Set(asked as number[])]
+		if (entryIds.length > 500) throw new Error("Move at most 500 entries at once.")
+
+		const result = await db.transaction((tx) =>
+			moveEntriesDownTheTree(tx, {
+				lorebookId: book.id,
+				entryIds,
+				target: target as number | null
+			})
+		)
+
+		// The lists land before the reply closes the dialog. Best-effort: the
+		// move has landed, so a failed refresh is never its refusal.
+		try {
+			for (const typeId of new Set(result.moved.map((m) => m.typeId)))
+				await relistEntries(socket, book.id, typeId as any, emitToUser)
+		} catch (err) {
+			console.warn("[amendments:moveDownTheTree] list refresh failed:", err)
+		}
+		const res = {
+			lorebookId: book.id,
+			branchId: target as number | null,
+			entryIds
+		}
+		emitToUser("amendments:moveDownTheTree", res)
+		await announceReadingMoved(
+			(socket as any).io,
+			await sessionsOnLines(db, book.id, result.startedLines)
+		)
+		return res
+	},
+	"The entry could not be moved.",
+	undefined,
+	(p) => ({ lorebookId: (p as any)?.lorebookId })
 )
 
 /**
@@ -2476,6 +2905,7 @@ export function registerAmendmentHandlers(
 	register(socket, amendmentsForkHandler, emitToUser)
 	register(socket, amendmentsRenameBranchHandler, emitToUser)
 	register(socket, amendmentsDeleteBranchHandler, emitToUser)
+	register(socket, amendmentsMoveDownTheTreeHandler, emitToUser)
 	register(socket, amendmentsPlaceHandler, emitToUser)
 	register(socket, amendmentsUnplaceHandler, emitToUser)
 }

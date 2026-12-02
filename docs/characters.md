@@ -10,7 +10,7 @@ A character is someone in your stories: their name, who they are, how they talk 
 
 A **card** is a character saved as a file, usually a picture with the character written inside it. Cards are how characters are shared between apps such as Serene Pub and SillyTavern.
 
-Your characters are yours: other accounts on the same server don't see them.
+Your characters are yours: other accounts on this pub don't see them.
 
 ## The basics
 
@@ -30,7 +30,7 @@ The new character in your list, with its picture, name and one line about it: it
 
 ### Write one yourself
 
-**Write a character** opens a short guided creator, one step at a time: **Name**, **Avatar**, **Description**, **Personality** and **First message**. Only the name and description are required; skip the rest and fill them in later. Each step shows an example and tips on what to write. **Write a persona** is the same creator without **First message**: the AI never plays a persona, so it has nothing to open with.
+**Write a character** opens a short guided creator, one step at a time: **Name**, **Avatar**, **Description**, **Personality** and **First message**. Only the name is required; skip the rest and fill them in later. Each step shows an example and tips on what to write. **Write a persona** is the same creator without **First message**: the AI never plays a persona, so it has nothing to open with.
 
 - **Description**: who they are: looks, background, role in the story.
 - **Personality**: how they think, feel and behave.
@@ -39,7 +39,7 @@ The new character in your list, with its picture, name and one line about it: it
 Prefer every field at once? Turn off **Easy character creation** in **Settings › User**, and **New** opens the full form instead.
 
 :::warning If this didn't work
-- **Next stays grey**: the name or the description is empty.
+- **Next stays grey**: the name is empty.
 - **The new character isn't in the list**: check that no filter is on. Each filter in force shows as a chip under the search box, and its **×** clears it.
 :::
 
@@ -54,14 +54,17 @@ The **Characters** list has one row for each character. A row is one of:
 - someone else's card that a lorebook you can read uses;
 - a **cast member with no character card**.
 
-A card's row wears one badge, **Card**. The card's tags sit behind a **+N** after it; hover it to see them. A cast member with no card has no badge, and its picture falls back to its initial.
+A card's row wears one badge, **Card**, and hovering it says what it means. The card's tags sit behind a **+N** after it; hover it to see them. A cast member with no card has no badge, and its picture falls back to its initial.
 
 The line under each name is the summary (for a shared card, _From ‹owner›_), then where the character is used:
 
 - _Not in a lorebook yet_
 - _In ‹lorebook›_
 - _In ‹session›'s notes_
+- _In the notes of 2 sessions_
 - _In 2 lorebooks_
+
+A session's notes are not a lorebook, so a card's count holds lorebooks only: a card in one lorebook and in a session's notes reads _In ‹lorebook›_. The notes are named only when nothing else holds the character, by the session's current name. A cast member kept only in a session's notes (listed with **In my stories**) reads _In ‹session›'s notes_ and opens there.
 
 The summary is the character's **Summary** when it has one. Otherwise it's the first sentence of the creator notes or the description, skipping sheet lines such as "Name: …" and "Gender: …" at the top.
 
@@ -106,7 +109,7 @@ Press **Edit** under the name on a character's page, or **Edit** in its **⋮** 
 | **Likeness** | How pictures of the character are drawn. See [Likeness](#likeness). |
 | **Stats** | The stats the character brings to every session. See [Stats on a card](#stats-on-a-card). |
 
-Only **Name** and **Description** are required. A field with a small eye icon is sent to the AI with every reply ("This field will be visible in prompts"); the others are for you.
+Only **Name** is required. A field with a small eye icon is sent to the AI with every reply ("This field will be visible in prompts"); the others are for you.
 
 - **Nickname**: what others call them in replies.
 - **Aliases**: other names they go by. When lore is looked up, a mention of one counts as a mention of the character.
@@ -122,6 +125,8 @@ With [advanced controls](./themes-and-settings.md#show-advanced-controls) on, th
 
 **Greetings** is one list. A new session opens with the first greeting and offers the others as swipes. Mark a greeting **Group sessions only** and group sessions use it; when no greeting is marked, a group session uses the others. Empty greetings are kept, as empty swipes. With advanced controls off, only the first greeting shows. After a save, the marked greetings are listed after the others.
 
+A character that comes with the pub or a plugin can't be changed by anyone, the administrator included: its picture, gallery, sprites, stats, versions and delete all answer *This character comes with ‹plugin›: make your own copy to change it.* (*the pub* for the pub's own). **Copy to my characters**, from its cast member in the lorebook, makes one of your own to change. Disabling or removing the plugin is the administrator's way to take it away. The card's page shows that sentence once, with **Copy to my characters** beside it, and offers no Edit, gallery or sprite controls. In the Characters list its row's menu has no **Edit**, **Use as persona** or **Delete**, and its cast member's page in the lorebook says what it comes with, as the lorebook's own header does.
+
 Press **Save** (or **Ctrl S**) to keep your changes. While there are unsaved changes the header says **Unsaved changes**, and leaving asks **Discard unsaved changes?** first.
 
 ### Card versions
@@ -131,8 +136,9 @@ A card can keep more than one version of itself, so a cast member can stay on th
 - **Save as new version**, beside **Save**, saves your changes as the card's next version. It asks for the **Version label**, filled in with the next number after the newest version's (_1.0_ becomes _1.1_, _v2_ becomes _v3_). The newest version is the card's **current** one: new cast members start from it.
 - When cast members stay on an older version, the form stays open after the save and says who (_3 cast members stay on v1.0: Bianca, Theo, Ada._). Each name opens that cast member.
 - With more than one version, a picker under the name shows them (_v1.0 · v1.1 · current_). Pick one to edit it. **Save** writes the version you picked, in place, and every cast member still on that version reads the change (_Saving changes v1.0 in place; v1.1 is the current version._). Changing **Version label** and saving renames that version.
+- 🚧 Each version keeps its own **Edit history**, under the name (_Edit history · 3 edits_; it shows once there is an edit). Every save that changes the version you are editing keeps what each field said before, with who and when: your saves, a new avatar or likeness picture, and a change an app makes for you. Picking another version shows that version's. **Restore** puts back what an edit replaced, as a save of your own (it is listed too); it is turned off while the form holds unsaved changes. **Clear edit history…** at the end of the open list clears that version's. A version keeps its latest 50 edits, and always the latest one a person made. **Save as new version** starts the new version with no edit history. Importing a card, a new card, an export, a copy of a cast member and anything a lorebook copies carry none. An administrator can clear every edit history in [Data and backups](./system-settings.md#data-and-backups).
 
-A card is a starter: it gives enough to begin a story. Once the card is in a lorebook, it represents a **cast member** there, and what a story changes about the character is kept on that member (see [What the member tells in their own words](./lorebook-cast.md#what-the-member-tells-in-their-own-words)). When a card represents any cast members, a line under the name says in which lorebooks (_In 1 lorebook: Atlas of Everything_); each lorebook's name opens that member. If one retells parts of the card, such as its description or face, the line names those parts after the lorebook (_(retells description, face)_); hover the line for how many members the card represents. A member on an older version of the card gets a line under it (_On card v1.0; the card is on v1.1._) with **Update ‹name› to card v1.1**, which moves that member onto the current version; there is no button for all of them at once. Editing the card changes every member on the version you edit that still reads that part from the card; a member's retold parts stay as they are. The same line shows on the character's profile, under the name. In the edit form, a sentence under it says which cast members editing changes and which of their parts are their own (_Editing this changes Bianca in Porto Alto and The Shared House (their description, scenario, greetings, example dialogues and face; their personality is their own there)._); as in the line above, each lorebook's name in it opens that member. It is left out when every part is the member's own everywhere.
+A card is a starter: it gives enough to begin a story. Once the card is in a lorebook, it represents a **cast member** there, and what a story changes about the character is kept on that member (see [What the member tells in their own words](./lorebook-cast.md#what-the-member-tells-in-their-own-words)). When a card represents any cast members, a line under the name says in which lorebooks (_In 1 lorebook: Atlas of Everything_); each lorebook's name opens that member. A session's notes are never on this line, and it offers no update for a member kept there: open that member from the session (its cast panel, or a message's name), where its own page offers the update. If one retells parts of the card, such as its description or face, the line names those parts after the lorebook (_(retells description, face)_); hover the line for how many members the card represents. A member on an older version of the card gets a line under it (_On card v1.0; the card is on v1.1._) with **Update ‹name› to card v1.1**, which moves that member onto the current version; there is no button for all of them at once. Editing the card changes every member on the version you edit that still reads that part from the card; a member's retold parts stay as they are. The same line shows on the character's profile, under the name. In the edit form, a sentence under it says which cast members editing changes and which of their parts are their own (_Editing this changes Bianca in Porto Alto and The Shared House (their description, scenario, greetings, example dialogues and face; their personality is their own there)._); as in the line above, each lorebook's name in it opens that member. Because editing the card changes them too, this sentence also names members kept in a session's notes, as _‹session›'s notes_. It is left out when every part is the member's own everywhere.
 
 ### Favorites, folders and tags
 
@@ -292,7 +298,7 @@ Some cards come with a lorebook (their world). After the import, **Import the lo
 - **Larger than 64 MB**, or whose character data is larger than 16 MB, is refused before it uploads.
 - **A damaged card** is refused with a message, rather than half-imported.
 - **Pictures stored as web addresses** inside a card aren't downloaded, so those sprites are left out (and counted in the message).
-- **Too many at once**: you can import two cards or lorebooks at a time. A third waits until one finishes.
+- **Too many at once**: you can import two cards or lorebooks at a time. A third is refused, with a message asking you to wait for one to finish.
 
 ## Exporting a character
 
@@ -309,7 +315,7 @@ The file carries:
 - **Serene Pub's own stats**, so a Serene Pub import gets them back exactly. Stats you declared yourself travel under your name, and whoever imports the card gets their own copy under theirs.
 - **Other apps' data** that came in with the card.
 
-If the character is in a lorebook's cast, **Include a lorebook (optional)** can put that book inside the card, so it travels with the character. The card holds the book as it reads on its main line, without branches or dated changes. SillyTavern reads it as ordinary world info.
+If the character is in a lorebook's cast, **Include a lorebook (optional)** can put that book inside the card (a session's notes are never offered), so it travels with the character. The card holds the book as it reads on its main line, without branches or dated changes. SillyTavern reads it as ordinary world info.
 
 The file is named after the character, such as `john_watson.v3.json`, `john_watson.charx` or `john_watson.v3.png`.
 
@@ -317,7 +323,7 @@ The file is named after the character, such as `john_watson.v3.json`, `john_wats
 
 On a pub with [user accounts](./users-and-accounts.md), you can let another person see one of your characters. Open the character and choose **Share…** from its **⋯** menu, then tick the people. Untick someone to take it back.
 
-What they get is read-only: the character appears in their Characters view under **Shared with you**, they can open it and read everything, and they can **Copy to my characters** to make their own copy (or export the card). They can't edit yours, and they can't put yours in a session as it is: a session's cast is made of characters its owner has, so they copy first. A shared character can also be attached in [Messages](./messages.md#attaching-things) to anyone it is shared with.
+What they get is read-only: the character appears in their Characters view under **Shared with you**, they can open it and read everything, and they can **Copy to my characters** to make their own copy (or export the card). They can't edit yours, and they can't put yours in a session or a lorebook's cast as it is: they copy first. A guest in someone's session can pick it in **Edit session**, which puts a copy in that session's notes for them to play (see [What guests may seat](./sessions.md#what-guests-may-seat)); you see no change, and your character and the copy never change each other. The copy remembers which character it came from only so the guest isn't offered it twice; you can't reach the copy through your character. Copies made before this aren't remembered, so those characters can be offered once more. A shared character can also be attached in [Messages](./messages.md#attaching-things) to anyone it is shared with.
 
 Guests in your sessions see the cast's characters without any sharing; sharing is for a character outside a session.
 

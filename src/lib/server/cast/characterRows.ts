@@ -32,7 +32,9 @@ import { cardsNow } from "./seatedCast"
 import { membersAsRead, type MemberAsRead } from "./memberAsRead"
 import {
 	genuineProvidedMarkSql,
+	markedBook,
 	providedBooksReadableBy,
+	providedCardProblem,
 	shownLorebook
 } from "$lib/server/plugins/providedMarks"
 import {
@@ -122,8 +124,9 @@ function readableBookSql(
 }
 
 /**
- * S: the own books (notes) of the sessions the asker owns or is a guest of —
- * the membership `ownBookAccessFor` checks — as one set predicate.
+ * S: the own books (notes) of the sessions the asker owns — the access
+ * `ownBookAccessFor` gives (a guest has none: owner ruling G2, 2026-11-16) —
+ * as one set predicate.
  */
 function storyBookSql(col: SQL | unknown, askerId: number): SQL {
 	const L = schema.lorebooks
@@ -132,8 +135,6 @@ function storyBookSql(col: SQL | unknown, askerId: number): SQL {
 		WHERE ${L.sessionId} IS NOT NULL AND ${shownLorebook()}
 		AND ${L.sessionId} IN (
 			SELECT ${schema.sessions.id} FROM ${schema.sessions} WHERE ${schema.sessions.userId} = ${askerId}
-			UNION
-			SELECT ${schema.sessionGuests.sessionId} FROM ${schema.sessionGuests} WHERE ${schema.sessionGuests.userId} = ${askerId}
 		)
 	)`
 }
@@ -465,7 +466,9 @@ async function buildRows(
 				.select({
 					id: schema.lorebooks.id,
 					name: schema.lorebooks.name,
-					sessionId: schema.lorebooks.sessionId
+					sessionId: schema.lorebooks.sessionId,
+					uuid: schema.lorebooks.uuid,
+					extraJson: schema.lorebooks.extraJson
 				})
 				.from(schema.lorebooks)
 				.where(inArray(schema.lorebooks.id, bookIds))
@@ -489,23 +492,53 @@ async function buildRows(
 			: []
 	)
 	const bookById = new Map(books.map((b) => [b.id, b]))
-	const reachOfBooks = (ids: readonly number[]) => {
-		const distinct = [...new Set(ids)]
-		const one =
-			distinct.length === 1 ? bookById.get(distinct[0]!) : undefined
-		return {
-			lorebookCount: distinct.length,
-			lorebook: one
-				? {
-						id: one.id,
-						name: one.name,
-						sessionId: one.sessionId,
-						sessionName:
-							one.sessionId != null
-								? (sessionNames.get(one.sessionId) ?? null)
-								: null
-					}
+	const bookReach = (book: {
+		id: number
+		name: string
+		sessionId: number | null
+	}) => ({
+		id: book.id,
+		name: book.name,
+		sessionId: book.sessionId,
+		sessionName:
+			book.sessionId != null
+				? (sessionNames.get(book.sessionId) ?? null)
 				: null
+	})
+	/**
+	 * A card row's reach counts real lorebooks only and names notes apart
+	 * (`notesCount`); a member's own row counts its own book, notes included.
+	 */
+	const reachOfBooks = (
+		ids: readonly number[],
+		{ notesApart }: { notesApart: boolean }
+	) => {
+		const distinct = [...new Set(ids)]
+		if (!notesApart) {
+			const one =
+				distinct.length === 1 ? bookById.get(distinct[0]!) : undefined
+			return {
+				lorebookCount: distinct.length,
+				notesCount: 0,
+				lorebook: one ? bookReach(one) : null
+			}
+		}
+		const known = distinct.flatMap((id) => {
+			const book = bookById.get(id)
+			return book ? [book] : []
+		})
+		const real = known.filter((b) => b.sessionId == null)
+		const notes = known.filter((b) => b.sessionId != null)
+		const one =
+			real.length === 1
+				? real[0]
+				: real.length === 0 && notes.length === 1
+					? notes[0]
+					: undefined
+		return {
+			lorebookCount: real.length,
+			notesCount: notes.length,
+			lorebook: one ? bookReach(one) : null
 		}
 	}
 
@@ -606,6 +639,26 @@ async function buildRows(
 		ownerRows.map((u) => [u.id, u.displayName || u.username || null])
 	)
 
+	// Provided cards: a provided card is a hidden carrier (`NOT genuineProvidedMarkSql()` keeps it out of
+	// every card row), so its only row is its member's in the provided lorebook. The pure book mark
+	// picks the candidates; one marked member per book asks `providedCardProblem` (owner present,
+	// sentence), since the answer is the book's.
+	const readOnlyOf = new Map<Key, string>()
+	const reasonOfBook = new Map<number, string | null>()
+	for (const key of scan) {
+		if (key.k !== 1) continue
+		const stored = storedMembers.find((m) => m.id === key.i)
+		const book = stored ? bookById.get(stored.lorebookId) : undefined
+		if (!stored || !book || !markedBook(book.extraJson, book.uuid)) continue
+		if (!reasonOfBook.has(book.id))
+			reasonOfBook.set(
+				book.id,
+				await providedCardProblem(db, { castMemberId: stored.id })
+			)
+		const reason = reasonOfBook.get(book.id)
+		if (reason) readOnlyOf.set(key, reason)
+	}
+
 	const ownWords = (m: MemberAsRead) =>
 		m.cardless || m.followsCard.length < RETOLD_FIELDS.length
 
@@ -648,7 +701,10 @@ async function buildRows(
 					description: card.description
 				}),
 				face: faceOf(card.avatarMediaId),
-				reach: reachOfBooks(members.map((m) => m.lorebookId)),
+				reach: reachOfBooks(
+					members.map((m) => m.lorebookId),
+					{ notesApart: true }
+				),
 				hasOwnWords: listed.some(ownWords),
 				isFavorite: mine && card.isFavorite,
 				isPersona: mine && card.isPersona,
@@ -686,7 +742,7 @@ async function buildRows(
 							summary: stored.summary
 						}),
 				face: read ? faceOf(read.faceMediaId) : null,
-				reach: reachOfBooks([stored.lorebookId]),
+				reach: reachOfBooks([stored.lorebookId], { notesApart: false }),
 				hasOwnWords: read ? ownWords(read) : stored.characterId == null,
 				isFavorite: false,
 				isPersona: false,
@@ -696,7 +752,10 @@ async function buildRows(
 				isSharedWithMe: false,
 				ownerName: null,
 				readableMember: null,
-				tags: []
+				tags: [],
+				...(readOnlyOf.has(key)
+					? { readOnly: { reason: readOnlyOf.get(key)! } }
+					: {})
 			})
 		}
 	}

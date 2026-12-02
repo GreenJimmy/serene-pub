@@ -6,7 +6,7 @@ package carries yet. It is offered upstream; until it ships, this fork builds
 the SDK itself:
 
 - `sdk-commit` is the serene-pub-sdk commit the app is built against
-  (v0.6.0-pr-8).
+  (v0.6.0-pr-9).
 - `sdk-jump-to-start.patch` is applied on top of it.
 
 `.github/workflows/docker-fork.yml` checks that commit out as `.serene-pub-sdk`,

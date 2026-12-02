@@ -5,6 +5,7 @@
  * delete takes with it.
  */
 import { defaultLoadoutName } from "$lib/shared/loadouts/defaultLoadoutName"
+import { managedConnectionIds } from "$lib/client/components/connections/managedConnectionView"
 import type { AdminDeletion } from "$lib/client/components/admin/changelist"
 
 type ListRow = Pick<Sockets.Connections.List.Row, "id" | "name" | "type"> & {
@@ -107,8 +108,11 @@ export function connectionDeletion(
 /**
  * The manager switches a delete also turns off, so no half-removed install
  * is left: each manager only with the LAST of its rows — KoboldCPP with the
- * last managed KoboldCPP row, Ollama with the last Ollama connection (every
- * Ollama is managed against its own host).
+ * last row of its install (managed text and, until the boot fold retires it,
+ * managed image), audio.cpp with the last `audiocpp_managed` row, Ollama
+ * with the last Ollama connection (every Ollama is managed against its own
+ * host). Which rows are one install is `managedConnectionIds`, the same list
+ * the Connections view's Remove uses.
  *
  * ⚠ The last one, not any one: a pub can hold more than one managed KoboldCPP
  * row (an image row not yet folded, an import); switching the manager off
@@ -118,25 +122,66 @@ export function connectionDeletion(
  * Computed when the delete is ASKED (the list broadcast that follows drops
  * the row), and emitted by the caller only once the delete is acknowledged —
  * a refused delete must not leave a live connection with its manager off.
+ * Every event returned takes `{ enabled: false }`.
  */
+export type ManagerRelease =
+	| "systemSettings:updateKoboldCppManagerEnabled"
+	| "systemSettings:updateOllamaManagerEnabled"
+	| "audiocpp:updateSettings"
+
 export function managerFlagsReleased(
 	deletingIds: readonly number[],
 	rows: readonly { id?: number | null; type?: string | null }[]
-): (
-	| "systemSettings:updateKoboldCppManagerEnabled"
-	| "systemSettings:updateOllamaManagerEnabled"
-)[] {
+): ManagerRelease[] {
 	const going = new Set(deletingIds)
-	const out: (
-		| "systemSettings:updateKoboldCppManagerEnabled"
-		| "systemSettings:updateOllamaManagerEnabled"
-	)[] = []
-	const lastOfType = (type: string) => {
-		const of = rows.filter((r) => r.id != null && r.type === type)
-		return of.length > 0 && of.every((r) => going.has(r.id!))
+	const out: ManagerRelease[] = []
+	const lastOf = (kind: "koboldcpp" | "audiocpp" | "ollama") => {
+		const ids = managedConnectionIds(kind, rows)
+		return ids.length > 0 && ids.every((id) => going.has(id))
 	}
-	if (lastOfType("koboldcpp_managed"))
+	if (lastOf("koboldcpp"))
 		out.push("systemSettings:updateKoboldCppManagerEnabled")
-	if (lastOfType("ollama")) out.push("systemSettings:updateOllamaManagerEnabled")
+	if (lastOf("audiocpp")) out.push("audiocpp:updateSettings")
+	if (lastOf("ollama")) out.push("systemSettings:updateOllamaManagerEnabled")
 	return out
+}
+
+/** The widest an address's requests-at-once count may be set. */
+export const LLM_LANE_WIDTH_MAX = 16
+
+/** What the override field says when its value is refused. */
+export const LLM_LANE_WIDTH_REFUSAL =
+	"Use a whole number from 1 to 16, or leave it empty for the default."
+
+/**
+ * The override field's value as the write it means: empty (or a cleared
+ * number input, which binds `null`) is `null`, back to the default; a whole
+ * number from 1 to 16 is that number; anything else is a refusal sentence.
+ */
+export function llmLaneWidthParse(
+	value: string | number | null | undefined
+): { ok: true; width: number | null } | { ok: false; refusal: string } {
+	if (value == null) return { ok: true, width: null }
+	if (typeof value === "string") {
+		if (!value.trim()) return { ok: true, width: null }
+		if (!/^\d+$/.test(value.trim()))
+			return { ok: false, refusal: LLM_LANE_WIDTH_REFUSAL }
+		value = Number(value.trim())
+	}
+	if (
+		!Number.isInteger(value) ||
+		value < 1 ||
+		value > LLM_LANE_WIDTH_MAX
+	)
+		return { ok: false, refusal: LLM_LANE_WIDTH_REFUSAL }
+	return { ok: true, width: value }
+}
+
+/** A host row's "used by" line: the connections' names, or the empty words. */
+export function llmLaneUsedBy(
+	connections: readonly { id: number; name: string }[]
+): string {
+	return connections.length
+		? connections.map((c) => c.name).join(", ")
+		: "No connection uses this address now."
 }

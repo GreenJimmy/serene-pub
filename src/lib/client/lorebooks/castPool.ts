@@ -1,5 +1,6 @@
 import { CAST_KIND, type PoolItem } from "./poolFilter"
 import type { RetoldFlags } from "$lib/shared/lorebooks/retold"
+import type { CastMemory } from "$lib/shared/lorebooks/castMemory"
 import {
 	hasOwnNames,
 	memberShownName
@@ -52,6 +53,8 @@ export interface CastRow {
 	 * to that card's default and is kept as written.
 	 */
 	spriteSet?: string | null
+	/** Sessions and their routines leave this member as it is. */
+	castMemberLock?: boolean | null
 	/**
 	 * The member's own words for the card's fields (retold fields, PLAN
 	 * cast-retold-fields). Kept whether or not `retold` says they are read:
@@ -70,6 +73,10 @@ export interface CastRow {
 	characterId?: number | null
 	/** The cast version these columns are (the one in force at the book's present on main). */
 	castVersionId?: number | null
+	/** The member's base version (undated, main, no life point): what *From the beginning* saves. */
+	baseVersionId?: number | null
+	/** The member's base version's Memory: what *From the beginning*'s Memory fold shows. Null when the member has none. */
+	baseMemory?: CastMemory | null
 	/** That version's own greetings marked for group sessions only. */
 	groupOnlyGreetings?: string[] | null
 	/** The member's base version, in column names: what they read before their first change. */
@@ -170,6 +177,7 @@ export function toCastMember(row: CastRow): CastMember {
 export type CastPoolItem = PoolItem & {
 	castKind: CastKind
 	summary: string
+	castMemberLock: boolean
 	avatar?: string
 }
 
@@ -223,6 +231,7 @@ export function castPoolItem(
 		updatedAt: timeOf(row.updatedAt),
 		castKind: member.kind,
 		summary: member.summary,
+		castMemberLock: row.castMemberLock === true,
 		avatar
 	}
 }

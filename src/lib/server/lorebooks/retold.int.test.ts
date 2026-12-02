@@ -32,11 +32,11 @@ vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 })
 let testDb: TestDb
 let dataDir: string
 
-vi.mock("$lib/server/db", async (importOriginal) => {
-	const actual = await importOriginal<typeof import("$lib/server/db")>()
-	const { createTestDb } = await import("$lib/server/utils/testDb")
-	const db = await createTestDb()
-	return { ...actual, db }
+vi.mock("$lib/server/db", async () => {
+	const { createTestDb, testDbModule } = await import(
+		"$lib/server/utils/testDb"
+	)
+	return testDbModule(await createTestDb())
 })
 
 beforeAll(async () => {
@@ -311,7 +311,7 @@ describe("sockets", () => {
 			noop
 		)
 		expect(banner.members).toEqual([
-			{ lorebookId: c.lorebook.id, lorebookName: c.lorebook.name, castId: c.binding.id, retold: ["face"],
+			{ lorebookId: c.lorebook.id, lorebookName: c.lorebook.name, ownBookSessionId: null, castId: c.binding.id, retold: ["face"],
 				followsCard: ["description", "personality", "scenario", "firstMessage", "alternateGreetings", "exampleDialogues", "postHistoryInstructions", "creatorNotes", "likeness"],
 				memberName: c.card.name,
 				// The card version the member's shown version reads (the card's v1, still current).

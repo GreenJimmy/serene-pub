@@ -36,11 +36,12 @@
 		narratorLine?: { voiceName: string | null; loadoutName?: string }
 		/** The asker administers the pub: they may be told about loadouts. */
 		isAdmin?: boolean
-		busy: (f: Field) => boolean
+		/** Said under the Read replies aloud switch when replies are not read aloud by themselves in this session. */
+		readAloudAbsent?: string
 		refusal: (f: Field) => string | null
 		onwrite: (f: Field, value: unknown | null) => void
 	}
-	let { fields, sessionId, showSpokenLines = false, envoys = [], narratorLine, isAdmin = false, busy, refusal, onwrite }: Props = $props()
+	let { fields, sessionId, showSpokenLines = false, envoys = [], narratorLine, isAdmin = false, readAloudAbsent, refusal, onwrite }: Props = $props()
 
 	let voices = $state<PickerVoice[]>([])
 	let voicesLoaded = $state(false)
@@ -149,7 +150,6 @@
 				{lede}
 				origin="voicebank"
 				{none}
-				disabled={busy(f)}
 				emptyText={voicesLoaded
 					? "No voices in this pub's voicebank yet. Set them up under Loadouts → Voices."
 					: "Loading voices…"}
@@ -158,9 +158,10 @@
 				}}
 			/>
 		{:else}
-			<p class="text-sm">{narratorName(f.value)}</p>
+			{@const rid = `${fieldDomId(f)}-reason`}
+			<p class="text-sm" aria-describedby={f.readOnlyReason ? rid : undefined}>{narratorName(f.value)}</p>
 			{#if overridable && !pickOf(f) && narratorNone.consequence && !narratorLine?.voiceName}<p class="text-surface-600-400 text-xs">{narratorNone.consequence}</p>{/if}
-			{#if f.readOnlyReason}<p class="text-surface-600-400 text-xs">{f.readOnlyReason}</p>{/if}
+			{#if f.readOnlyReason}<p id={rid} class="text-surface-600-400 text-xs">{f.readOnlyReason}</p>{/if}
 		{/if}
 		{@render err(f)}
 	</div>
@@ -177,6 +178,7 @@
 						class="bg-surface-100-900 rounded-base flex w-full gap-1 p-1 @sm:w-fit"
 						role="group"
 						aria-labelledby="{id}-label"
+						aria-describedby={readAloudAbsent ? `${id}-absent` : undefined}
 						data-testid="read-aloud-modes"
 					>
 						{#each readChoices as c (c.key)}
@@ -187,7 +189,6 @@
 									? 'preset-pressed'
 									: 'hover:preset-tonal'}"
 								aria-pressed={on}
-								disabled={busy(readAloud)}
 								data-mode={c.key}
 								onclick={() => !on && onwrite(readAloud, c.key)}
 							>
@@ -196,9 +197,10 @@
 						{/each}
 					</div>
 				{:else}
-					<p class="text-sm">{readChoices.find((c) => c.key === (readAloud.value ?? ""))?.label ?? String(readAloud.value ?? "")}</p>
-					{#if readAloud.readOnlyReason}<p class="text-surface-600-400 text-xs">{readAloud.readOnlyReason}</p>{/if}
+					<p class="text-sm" aria-describedby={readAloud.readOnlyReason ? `${id}-reason` : undefined}>{readChoices.find((c) => c.key === (readAloud.value ?? ""))?.label ?? String(readAloud.value ?? "")}</p>
+					{#if readAloud.readOnlyReason}<p id="{id}-reason" class="text-surface-600-400 text-xs">{readAloud.readOnlyReason}</p>{/if}
 				{/if}
+				{#if readAloudAbsent}<p id="{id}-absent" class="text-surface-600-400 text-xs">{readAloudAbsent}</p>{/if}
 				<p class="text-surface-600-400 text-xs" aria-live="polite" data-testid="read-aloud-line">{readLine ?? ""}</p>
 				{@render err(readAloud)}
 			</div>
@@ -215,7 +217,6 @@
 						labelHidden
 						options={templateChoices.map((c) => ({ value: c.key === "" ? "__pipeline__" : c.key, label: c.label, ...(c.line ? { hint: c.line } : {}) }))}
 						value={current === "" ? "__pipeline__" : current}
-						disabled={busy(template)}
 						onValueChange={(v) => {
 							const next = v === "__pipeline__" ? "" : v
 							if (next !== current) onwrite(template, next === "" ? null : next)
@@ -225,8 +226,8 @@
 						{templateChoices.find((c) => c.key === current)?.line ?? ""}
 					</p>
 				{:else}
-					<p class="text-sm">{templateChoices.find((c) => c.key === current)?.label ?? current}</p>
-					{#if template.readOnlyReason}<p class="text-surface-600-400 text-xs">{template.readOnlyReason}</p>{/if}
+					<p class="text-sm" aria-describedby={template.readOnlyReason ? `${tid}-reason` : undefined}>{templateChoices.find((c) => c.key === current)?.label ?? current}</p>
+					{#if template.readOnlyReason}<p id="{tid}-reason" class="text-surface-600-400 text-xs">{template.readOnlyReason}</p>{/if}
 				{/if}
 				{@render err(template)}
 			</div>
@@ -265,7 +266,6 @@
 											lede={`Who reads ${e.name}'s lines.`}
 											origin="voicebank"
 											none={fallbackNone(e.fallback)}
-											disabled={busy(e.voice)}
 											emptyText={voicesLoaded
 												? "No voices in this pub's voicebank yet. Set them up under Loadouts → Voices."
 												: "Loading voices…"}
@@ -307,28 +307,33 @@
 		{#if language}
 			{@const lid = fieldDomId(language)}
 			<div class="flex flex-col gap-1" data-setting={language.id}>
-				<label class="flex flex-col gap-1 text-xs" for={lid}>
-					<span class="text-surface-600-400">{language.label || "Language"} (optional)</span>
-					<input
-						id={lid}
-						class="input w-24 rounded-base"
-						type="text"
-						maxlength="2"
-						placeholder="en"
-						value={typeof language.value === "string" ? language.value : ""}
-						disabled={busy(language) || !language.editable}
-						aria-describedby="{lid}-help"
-						onchange={(e) => {
-							const v = e.currentTarget.value.trim().toLowerCase()
-							if (v && !isLanguageCode(v)) {
-								langError = "Use a two-letter language code, such as en or ja."
-								return
-							}
-							langError = null
-							onwrite(language, v || null)
-						}}
-					/>
-				</label>
+				{#if language.editable}
+					<label class="flex flex-col gap-1 text-xs" for={lid}>
+						<span class="text-surface-600-400">{language.label || "Language"} (optional)</span>
+						<input
+							id={lid}
+							class="input w-24 rounded-base"
+							type="text"
+							maxlength="2"
+							placeholder="en"
+							value={typeof language.value === "string" ? language.value : ""}
+							aria-describedby="{lid}-help"
+							onchange={(e) => {
+								const v = e.currentTarget.value.trim().toLowerCase()
+								if (v && !isLanguageCode(v)) {
+									langError = "Use a two-letter language code, such as en or ja."
+									return
+								}
+								langError = null
+								onwrite(language, v || null)
+							}}
+						/>
+					</label>
+				{:else}
+					<p id="{lid}-label" class="text-surface-600-400 text-xs">{language.label || "Language"} (optional)</p>
+					<p class="text-sm" aria-labelledby="{lid}-label" aria-describedby={language.readOnlyReason ? `${lid}-reason` : undefined}>{typeof language.value === "string" ? language.value : ""}</p>
+					{#if language.readOnlyReason}<p id="{lid}-reason" class="text-surface-600-400 text-xs">{language.readOnlyReason}</p>{/if}
+				{/if}
 				<p id="{lid}-help" class="text-surface-600-400 text-xs">
 					{language.description ||
 						"The language this session is spoken in, as a two-letter code such as en or fr. Empty uses the pub's default."}

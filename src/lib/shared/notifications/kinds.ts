@@ -220,6 +220,21 @@ export const UPDATE_AVAILABLE = defineNotificationKind({
 })
 
 /**
+ * 🚧 A **condition**, not news (lane dbg-1, owner 2026-11-15): the diagnostic switch *Turn off step time
+ * limits* is on, raised for every administrator. It clears only when the switch goes off; viewing it only marks it
+ * read. A condition is also a notification here because the owner asked for it by name ("notification/activity,
+ * admin dashboard, and in the session activity/turn order widget").
+ */
+export const STEP_TIME_LIMITS_OFF = defineNotificationKind({
+	id: "core:notification/step-time-limits-off@1",
+	level: "attention",
+	clearsOn: "resolve",
+	title: "Step time limits are off",
+	detail: "A stuck step waits until someone stops it.",
+	cta: "Open Diagnostics"
+})
+
+/**
  * A 0.5.3 database finished upgrading (every admin, once). News: what changed
  * or could not be carried is in the admin History as upgrade notes.
  */
@@ -229,6 +244,24 @@ export const DATA_UPGRADE_DONE = defineNotificationKind({
 	clearsOn: "view",
 	title: "Your 0.5.3 data was upgraded to 0.6",
 	detail: "{notes} upgrade note(s) to read in History",
+	cta: "Open History"
+})
+
+/**
+ * The table check after a database engine move found a table whose index lists
+ * rows that its file does not hold (every admin, once, by the start that moved the
+ * database). `{tables}` is one already-joined string, so one table and several
+ * read alike. News about a risk the person must open to act on: it clears when
+ * it is read (opened from its call to action, or its History view on screen) —
+ * never because the Activity list was scrolled.
+ */
+export const ENGINE_CHECK_FOUND = defineNotificationKind({
+	id: "core:notification/engine-check-found@1",
+	level: "attention",
+	clearsOn: "view",
+	title: "Some tables may be missing rows after the database engine move",
+	detail:
+		"The check found a problem in: {tables}. Everything that could be read was converted. Keep the original and the old-format backup until this has been looked at.",
 	cta: "Open History"
 })
 
@@ -281,7 +314,10 @@ export const regardingFor = {
 	/** `source` is `koboldcpp` · `ollama` · `onnx`; `key` names the model. */
 	download: (source: string, key: string) => `download:${source}:${key}`,
 	update: () => `app:update`,
+	/** 🚧 The diagnostic switch *Turn off step time limits*. */
+	stepTimeLimitsOff: () => `app:step-time-limits-off`,
 	dataUpgrade: () => `app:data-upgrade`,
+	engineCheckFound: () => `app:engine-check-found`,
 	move: (sessionId: number) => `session:${sessionId}/move`,
 	form: (sessionId: number, messageId: number, blockId: string) =>
 		`session:${sessionId}/form:${messageId}/${blockId}`,

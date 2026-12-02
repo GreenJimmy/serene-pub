@@ -5,6 +5,7 @@ import type { Handler } from "$lib/shared/events"
 import { withSessionGenerationLock } from "$lib/server/utils/sessionGenerationLock"
 import { checkSessionAccess } from "$lib/server/utils/sessionAccess"
 import { DEFAULT_CHANNEL, channelWhere } from "$lib/server/messages/channels"
+import { MAIN_STORY_LANE, laneOf, storyLanesOfSession } from "$lib/server/channels/storyChannels"
 import { activityError, activityStore } from "$lib/server/utils/activityStore"
 import {
 	loreWriteRefusal,
@@ -12,23 +13,11 @@ import {
 } from "$lib/server/messages/writes"
 import { attachedOrOwnBookOf } from "$lib/server/lorebooks/ownBook"
 import { loreSourceIdsOf } from "$lib/server/pipelines/runtime/loreSources"
-
-/**
- * 🚧 pr-6 (B §B-7, A11): the summarize actions' identities, built once — the
- * spec builders are not free. The host resolves the pipeline through the
- * session's registration on the action, never by a spec id.
- */
-let summarizeIdentities: { world: string; character: string } | undefined
-async function summarizeActionIdentities(): Promise<{ world: string; character: string }> {
-	if (!summarizeIdentities) {
-		const { summarizeWorldSpec, summarizeCharacterSpec } = await import("@serene-pub/core-catalog")
-		summarizeIdentities = {
-			world: summarizeWorldSpec().actions["summarize-world"].identity,
-			character: summarizeCharacterSpec().actions["summarize-character"].identity
-		}
-	}
-	return summarizeIdentities
-}
+import { haltExplanationFor } from "$lib/server/pipelines/runtime/haltExplanation"
+import {
+	summarizerOffSentence,
+	summaryRegistrationStateOf
+} from "$lib/server/pipelines/registrations/summaryRegistration"
 
 export const sessionsSummarizeHandler: Handler<
 	Sockets.Sessions.Summarize.Params,
@@ -40,6 +29,7 @@ export const sessionsSummarizeHandler: Handler<
 		const {
 			sessionId,
 			messageIds,
+			channel,
 			loreType,
 			topic,
 			lorebookBindingCharacterId
@@ -99,6 +89,12 @@ export const sessionsSummarizeHandler: Handler<
 		const summaryBookId = await attachedOrOwnBookOf(db, sessionId)
 		if (summaryBookId == null) throw new Error("Session not found or access denied.")
 
+		// The session's registration on the summarize action (A11), found by registration, never by a spec id. A
+		// summarizer switched off refuses the press here, before a card exists, as the refusals above do.
+		const summarizer = await summaryRegistrationStateOf(db, sessionId, loreType)
+		if (summarizer.state === "switchedOff")
+			throw new Error(summarizerOffSentence(loreType, summarizer.by, { isAdmin: socket.user!.isAdmin === true }))
+
 		// Register the activity BEFORE the lock. The lock is FIFO, so a
 		// summarize started during an in-flight generation waits that
 		// generation out — without a card first, the user sees nothing at all,
@@ -145,7 +141,9 @@ export const sessionsSummarizeHandler: Handler<
 				// would queue the user's next message behind minutes of LLM
 				// calls. That is exactly the trap a minimize-first flow must
 				// not set. Same scoping as scenes:process.
-				// "All" means all of one channel (20 §7): a summary that folded
+				// "All" means all of one story channel (20 §7, CP5): `main`, or the
+				// named lane when it is a story channel of this session the caller
+				// reads. A summary that folded
 				// a side conversation into the account of the main one would be
 				// wrong in a way nothing downstream could detect. A picked
 				// list is taken as given — the person picked those rows, lane
@@ -155,15 +153,25 @@ export const sessionsSummarizeHandler: Handler<
 				// channel (ruling 2026-09-09), so "all of main" is every lane
 				// of main — which is what the word "all" says, and what the
 				// host's own `summarize_source` read resolves it to.
+				let lane: string = DEFAULT_CHANNEL
+				if (messageIds === "all" && typeof channel === "string" && channel.trim()) {
+					const named = laneOf(channel)
+					if (named !== MAIN_STORY_LANE) {
+						const { laneViewFor, laneViewAllows } = await import("$lib/server/channels/lanes")
+						if (
+							(await storyLanesOfSession(db as unknown as Db, sessionId)).includes(named) &&
+							laneViewAllows(await laneViewFor(db as unknown as Db, sessionId, userId), named)
+						) {
+							lane = named
+						}
+					}
+				}
 				const whereClause =
 					messageIds === "all"
 						? and(
 								eq(schema.sessionMessages.sessionId, sessionId),
 								eq(schema.sessionMessages.isHidden, false),
-								channelWhere(
-									schema.sessionMessages.channel,
-									DEFAULT_CHANNEL
-								)
+								channelWhere(schema.sessionMessages.channel, lane)
 							)
 						: and(
 								eq(schema.sessionMessages.sessionId, sessionId),
@@ -199,26 +207,15 @@ export const sessionsSummarizeHandler: Handler<
 				const { runSpec } = await import(
 					"$lib/server/pipelines/runtime/runTurn"
 				)
-				// The pipeline is the session's registration on the summarize
-				// action (A11) — resolved like deletion is, never by a spec id.
-				const { resolveSubjectVerdict, STANDARD_GENRE_ID } = await import(
-					"$lib/server/pipelines/entities/sessionGenres"
-				)
-				const identities = await summarizeActionIdentities()
-				const routed = await resolveSubjectVerdict(
-					db,
-					session.genreId ?? STANDARD_GENRE_ID,
-					loreType === "world" ? identities.world : identities.character,
-					{ sessionId }
-				)
-				if (!routed.spec) {
+				const found = summarizer.state === "found" ? summarizer.found : null
+				if (!found) {
 					return failRun(
 						loreType === "world"
 							? "This session's genre registers no world summary."
 							: "This session's genre registers no character summary."
 					)
 				}
-				const specId = routed.spec
+				const specId = found.spec
 
 				// Coarse progress from step labels. The pipeline owns batching,
 				// so the total is not known up front; the count ticking upward
@@ -248,8 +245,8 @@ export const sessionsSummarizeHandler: Handler<
 					specId,
 					registration: {
 						family: "action",
-						key: routed.registrationKey!,
-						minAge: routed.registrationMinAge ?? 0
+						key: found.key,
+						minAge: found.minAge
 					},
 					// So the status relay pushes `sessions:runStatus` beside
 					// the modal's own progress frame (R-19) — a summarize run
@@ -261,8 +258,13 @@ export const sessionsSummarizeHandler: Handler<
 						scope: { sessionId },
 						request: {
 							topic: topic || undefined,
+							// The host's id-less read is `main`'s; another lane's run gets the ids this handler read.
 							messageIds:
-								messageIds === "all" ? undefined : messageIds
+								messageIds !== "all"
+									? messageIds
+									: lane === DEFAULT_CHANNEL
+										? undefined
+										: rawMessages.map((m) => m.id)
 						}
 					},
 					signal: abortController.signal,
@@ -341,10 +343,16 @@ export const sessionsSummarizeHandler: Handler<
 					const why =
 						receipt.haltReason ??
 						"the pipeline stopped without producing a summary"
+					// Only an administrator reads the reason; summarize needs
+					// the owner, so a guest never reaches a run.
 					return failRun(
-						receipt.haltNodeKey
-							? `${why} (at '${receipt.haltNodeKey}')`
-							: why
+						haltExplanationFor(
+							socket.user,
+							"summary",
+							receipt.haltNodeKey
+								? `${why} (at '${receipt.haltNodeKey}')`
+								: why
+						)
 					)
 				}
 

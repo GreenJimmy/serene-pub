@@ -15,7 +15,8 @@
  * - `deleteOwnedRows` — a member, place or line removed — deletes what each
  *   polymorphic table holds for those owners (`state/lorebookState.ts`
  *   `deleteOwnerStats` / `deletePlaceStats` call it);
- * - each `count` — the duplicate equality test (`lorebooks.duplicate.int.test.ts`).
+ * - each `count` — the duplicate equality test (`lorebooks.duplicate.int.test.ts`);
+ * - a subset copy (`CopyOptions.only`) puts named members and entries into a session's notes.
  *
  * A copy may land in a book that already holds rows (the fold of a parent
  * book into a session's own book), not only in an empty one. Then the copied
@@ -40,6 +41,8 @@ import * as schema from "$lib/server/db/schema"
 import { and, asc, eq, inArray, isNotNull, isNull, sql, type SQL } from "drizzle-orm"
 import type { PgTable } from "drizzle-orm/pg-core"
 import { LOCATION_TYPE_ID } from "$lib/shared/entries/types"
+import type { Line } from "$lib/shared/lorebooks/lineReading"
+import { onLineAtSql, sessionCutSql } from "$lib/server/state/lineSql"
 import {
 	CAST_VERSION_TAG_COLUMNS,
 	insertCastMemberCopy,
@@ -64,6 +67,8 @@ export interface IdMaps {
 	entries: IdMap
 	historyEntries: IdMap
 	scenes: IdMap
+	/** Source amendment id → copy id, filled by the dated-changes copy. */
+	amendments: IdMap
 	/** A cast member's own sprite sets (a card's sets are the card's, never the book's). */
 	spriteSets: IdMap
 	/**
@@ -82,6 +87,11 @@ export interface CopyOptions {
 	 * book"); default false.
 	 */
 	keepTurnTies?: boolean
+	/**
+	 * 🚧 A subset copy: only these members and entries (with what hangs from them, read on `line` at its head
+	 * when given), onto the target's main; lines, scenes, links, presences and the book's labels stay behind.
+	 */
+	only?: { entries: ReadonlySet<number>; bindings: ReadonlySet<number>; line?: Line }
 }
 
 export type PolymorphicScope = {
@@ -110,7 +120,7 @@ export interface LorebookTableSpec {
 	 * A second pass once every table is copied, for references that point
 	 * forward in the copy order (a cast member's scene, a line's parent).
 	 */
-	relink?(tx: Db, from: number, to: number, maps: IdMaps): Promise<void>
+	relink?(tx: Db, from: number, to: number, maps: IdMaps, opts?: CopyOptions): Promise<void>
 	/**
 	 * Delete the book's rows, for book delete AND overwrite import. Runs in
 	 * reverse registry order, so a row goes before what it points at, and the
@@ -154,6 +164,16 @@ const ENTRY_TAG_COLUMNS = ["content", "title", "keys", "secondaryKeys", "fields"
 /** A nullable reference through a map; a reference the map lacks is dropped. */
 export const via = (map: IdMap, id: number | null | undefined): number | null =>
 	id == null ? null : (map.get(id) ?? null)
+
+/**
+ * A reference the copy maps: `via`, except that in a subset copy a reference the map lacks stays as it is
+ * (the row of the source book the session still reads) instead of dropping.
+ */
+const viaOrKept = (
+	map: IdMap,
+	id: number | null | undefined,
+	opts: CopyOptions | undefined
+): number | null => (opts?.only && id != null ? (map.get(id) ?? id) : via(map, id))
 
 /**
  * An annotation's entity key names an entry (`entry:<id>`) or a cast member
@@ -341,14 +361,28 @@ function polymorphic(
 		countAs: opts.countAs,
 		copy: async (tx, from, to, maps, copyOpts = {}) => {
 			// `session_location` is a session's layer: never copied.
-			for (const kind of ["lorebook", "cast_member", "location"]) {
+			// A subset copy leaves the world (`lorebook`) with the book the session still reads.
+			for (const kind of copyOpts.only
+				? ["cast_member", "location"]
+				: ["lorebook", "cast_member", "location"]) {
 				const map = ownerMap(kind, from, to, maps)
 				const ownerIds = [...map.keys()]
 				if (ownerIds.length === 0) continue
-				const rows: any[] = await tx
+				let rows: any[] = await tx
 					.select()
 					.from(t)
 					.where(and(eq(t.ownerKind, kind), inArray(t.ownerId, ownerIds), isNull(t.sessionId)))
+				// A subset copy on a line takes the rows the session reads there at its head: the reader's own filter
+				// (line, fork cut through the history entry's date, session cut), so the two cannot disagree.
+				if (copyOpts.only?.line && opts.lineScoped) {
+					const line = copyOpts.only.line
+					const { rowsOnReading } = await import("$lib/server/state/reading")
+					rows = await rowsOnReading(
+						tx,
+						rows,
+						{ lorebookId: from, branchId: line.branchId, moment: null, forkedAt: null, line }
+					)
+				}
 				// Earliest anchor first, so the row in force keeps the highest id once `attributeRow` drops the anchors
 				// (a table without the column sorts by id, which is its order already).
 				rows.sort((x, y) => (x.validFromMessageId ?? -1) - (y.validFromMessageId ?? -1) || x.id - y.id)
@@ -403,7 +437,7 @@ const attributeRow = (r: any, maps: IdMaps, opts: CopyOptions) => ({
 	validFromMessageId: opts.keepTurnTies ? r.validFromMessageId : null,
 	// The COPY's branch, never the original's.
 	branchId: r.branchId == null ? null : via(maps.branches, r.branchId),
-	historyEntryId: via(maps.historyEntries, r.historyEntryId),
+	historyEntryId: viaOrKept(maps.historyEntries, r.historyEntryId, opts),
 	sceneId: via(maps.scenes, r.sceneId)
 })
 
@@ -419,7 +453,8 @@ export const LOREBOOK_TABLES: readonly LorebookTableSpec[] = [
 	bookScoped(schema.lorebookBranches, {
 		lineScoped: false,
 		countAs: "branches",
-		copy: async (tx, from, to, maps) => {
+		copy: async (tx, from, to, maps, opts) => {
+			if (opts?.only) return
 			const rows = await tx
 				.select()
 				.from(schema.lorebookBranches)
@@ -454,7 +489,8 @@ export const LOREBOOK_TABLES: readonly LorebookTableSpec[] = [
 				maps.branches.set(id, ins.id)
 			}
 		},
-		relink: async (tx, from, _to, maps) => {
+		relink: async (tx, from, _to, maps, opts) => {
+			if (opts?.only) return
 			const rows = await tx
 				.select()
 				.from(schema.lorebookBranches)
@@ -474,23 +510,26 @@ export const LOREBOOK_TABLES: readonly LorebookTableSpec[] = [
 	bookScoped(schema.lorebookBindings, {
 		lineScoped: false,
 		countAs: "castMembers",
-		copy: async (tx, from, to, maps) => {
-			const rows = await tx
+		copy: async (tx, from, to, maps, opts) => {
+			const all = await tx
 				.select()
 				.from(schema.lorebookBindings)
 				.where(eq(schema.lorebookBindings.lorebookId, from))
 				.orderBy(asc(schema.lorebookBindings.id))
+			const only = opts?.only
+			const rows = only ? all.filter((r) => only.bindings.has(r.id)) : all
 			// `binding` is unique per book. A target with no members takes every
 			// tag as it is; one with members gets a fresh tag per copied member,
 			// all minted before any row is written so a member's summary can
-			// name a member that comes after it.
+			// name a member that comes after it. A subset copy always mints, so
+			// the target's next number stays above every tag it holds.
 			const [held] = await tx
 				.select({ id: schema.lorebookBindings.id })
 				.from(schema.lorebookBindings)
 				.where(eq(schema.lorebookBindings.lorebookId, to))
 				.limit(1)
 			const tagOf = new Map<number, string>()
-			if (held) {
+			if (held || only) {
 				for (const row of rows) {
 					const fresh = await deriveNextBindingToken(to, tx)
 					tagOf.set(row.id, fresh)
@@ -507,17 +546,20 @@ export const LOREBOOK_TABLES: readonly LorebookTableSpec[] = [
 					lorebookId: to,
 					parentNodeId: null,
 					sceneId: null,
-					historyEntryId: null
+					historyEntryId: null,
+					createdBy: null,
+					copiedFromCharacterId: null
 				})
 				maps.bindings.set(id, ins.id)
 			}
 		},
-		relink: async (tx, from, _to, maps) => {
+		relink: async (tx, from, _to, maps, opts) => {
 			const rows = await tx
 				.select()
 				.from(schema.lorebookBindings)
 				.where(eq(schema.lorebookBindings.lorebookId, from))
 			for (const row of rows) {
+				if (!maps.bindings.has(row.id)) continue
 				if (row.parentNodeId == null && row.sceneId == null && row.historyEntryId == null)
 					continue
 				await tx
@@ -525,7 +567,7 @@ export const LOREBOOK_TABLES: readonly LorebookTableSpec[] = [
 					.set({
 						parentNodeId: via(maps.bindings, row.parentNodeId),
 						sceneId: via(maps.scenes, row.sceneId),
-						historyEntryId: via(maps.historyEntries, row.historyEntryId)
+						historyEntryId: viaOrKept(maps.historyEntries, row.historyEntryId, opts)
 					})
 					.where(eq(schema.lorebookBindings.id, maps.bindings.get(row.id)!))
 			}
@@ -537,11 +579,13 @@ export const LOREBOOK_TABLES: readonly LorebookTableSpec[] = [
 	bookScoped(schema.lorebookEntries, {
 		lineScoped: true,
 		countAs: "entries",
-		copy: async (tx, from, to, maps) => {
-			const rows = await tx
+		copy: async (tx, from, to, maps, opts) => {
+			const only = opts?.only
+			const all = await tx
 				.select()
 				.from(schema.lorebookEntries)
 				.where(eq(schema.lorebookEntries.lorebookId, from))
+			const rows = only ? all.filter((r) => only.entries.has(r.id)) : all
 			// `lorebook_entries_position_uq` is per book and entry type: a target that holds entries of a type keeps
 			// its positions, and the copies of that type are placed after them in their own order. An empty target
 			// shifts nothing.
@@ -579,7 +623,7 @@ export const LOREBOOK_TABLES: readonly LorebookTableSpec[] = [
 				.from(schema.lorebookEntries)
 				.where(eq(schema.lorebookEntries.lorebookId, from))
 			for (const row of rows) {
-				if (row.anchorEntryId == null) continue
+				if (row.anchorEntryId == null || !maps.entries.has(row.id)) continue
 				await tx
 					.update(schema.lorebookEntries)
 					.set({ anchorEntryId: via(maps.entries, row.anchorEntryId) })
@@ -593,7 +637,8 @@ export const LOREBOOK_TABLES: readonly LorebookTableSpec[] = [
 		table: schema.lorebookEntryVectors,
 		scope: "entry",
 		lineScoped: false,
-		copy: async (tx, _from, _to, maps) => {
+		copy: async (tx, _from, _to, maps, opts) => {
+			if (opts?.only) return
 			const ids = [...maps.entries.keys()]
 			if (ids.length === 0) return
 			const rows = await tx
@@ -626,7 +671,8 @@ export const LOREBOOK_TABLES: readonly LorebookTableSpec[] = [
 		table: schema.entryAnnotations,
 		scope: "entry",
 		lineScoped: false,
-		copy: async (tx, _from, _to, maps) => {
+		copy: async (tx, _from, _to, maps, opts) => {
+			if (opts?.only) return
 			const ids = [...maps.entries.keys()]
 			if (ids.length === 0) return
 			const rows = await tx
@@ -661,6 +707,28 @@ export const LOREBOOK_TABLES: readonly LorebookTableSpec[] = [
 			)
 	},
 
+	// Edit history — through its entry or its scene; it never travels.
+	{
+		table: schema.loreRedlines,
+		scope: "entry",
+		lineScoped: false,
+		notCopied: "edit history never travels (entries' and scenes')",
+		copy: async () => {},
+		purge: async (tx, lorebookId) => {
+			await tx
+				.delete(schema.loreRedlines)
+				.where(
+					sql`${schema.loreRedlines.entryId} IN ${entryIdsOf(lorebookId)} OR ${schema.loreRedlines.sceneId} IN ${sceneIdsOf(lorebookId)}`
+				)
+		},
+		count: (tx, lorebookId) =>
+			countWhere(
+				tx,
+				schema.loreRedlines,
+				sql`${schema.loreRedlines.entryId} IN ${entryIdsOf(lorebookId)} OR ${schema.loreRedlines.sceneId} IN ${sceneIdsOf(lorebookId)}`
+			)
+	},
+
 	// Scenes. The session capture (`sessionId`, `selectedMessageIds`) stays
 	// with the original: it names messages in a session that reads the
 	// ORIGINAL book, so a copy that kept it would show every captured scene
@@ -668,7 +736,8 @@ export const LOREBOOK_TABLES: readonly LorebookTableSpec[] = [
 	bookScoped(schema.scenes, {
 		lineScoped: true,
 		countAs: "scenes",
-		copy: async (tx, from, to, maps) => {
+		copy: async (tx, from, to, maps, opts) => {
+			if (opts?.only) return
 			const rows = await tx.select().from(schema.scenes).where(eq(schema.scenes.lorebookId, from))
 			// ★4b: the copy has no session, so no lane to number on — its name is
 			// written as the source shows it, custom from here on.
@@ -701,7 +770,8 @@ export const LOREBOOK_TABLES: readonly LorebookTableSpec[] = [
 		table: schema.sceneCharacters,
 		scope: "scene",
 		lineScoped: false,
-		copy: async (tx, _from, _to, maps) => {
+		copy: async (tx, _from, _to, maps, opts) => {
+			if (opts?.only) return
 			const ids = [...maps.scenes.keys()]
 			if (ids.length === 0) return
 			const cast = await tx
@@ -737,7 +807,8 @@ export const LOREBOOK_TABLES: readonly LorebookTableSpec[] = [
 	bookScoped(schema.narrativeRelationships, {
 		lineScoped: true,
 		countAs: "links",
-		copy: async (tx, from, to, maps) => {
+		copy: async (tx, from, to, maps, opts) => {
+			if (opts?.only) return
 			const rows = await tx
 				.select()
 				.from(schema.narrativeRelationships)
@@ -770,28 +841,44 @@ export const LOREBOOK_TABLES: readonly LorebookTableSpec[] = [
 	bookScoped(schema.entryAmendments, {
 		lineScoped: true,
 		countAs: "entryAmendments",
-		copy: async (tx, from, to, maps) => {
+		copy: async (tx, from, to, maps, opts) => {
+			const a = schema.entryAmendments
 			const rows = await tx
 				.select()
-				.from(schema.entryAmendments)
+				.from(a)
 				// A held amendment is one session's own change on another book's entry: a copy never carries it.
-				.where(and(eq(schema.entryAmendments.lorebookId, from), isNull(schema.entryAmendments.base)))
-			const copies = rows.flatMap(({ id: _id, ...a }) => {
+				// A subset copy on a line takes the amendments the session reads there at its head (fork cut included).
+				.where(
+					and(
+						eq(a.lorebookId, from),
+						isNull(a.base),
+						opts?.only?.line
+							? onLineAtSql(a.branchId, { year: a.year, month: a.month, day: a.day }, opts.only.line)
+							: undefined
+					)
+				)
+			const sources: number[] = []
+			const copies: (typeof schema.entryAmendments.$inferInsert)[] = []
+			for (const { id, ...a } of rows) {
 				const entryId = via(maps.entries, a.entryId)
-				return entryId == null
-					? []
-					: [
-							{
-								...a,
-								lorebookId: to,
-								entryId,
-								branchId: via(maps.branches, a.branchId),
-								historyEntryId: via(maps.historyEntries, a.historyEntryId),
-								fields: retag({ fields: remapAmendedFields(a.fields, maps) }, ["fields"], maps).fields
-							}
-						]
-			})
-			if (copies.length > 0) await tx.insert(schema.entryAmendments).values(copies)
+				if (entryId == null) continue
+				sources.push(id)
+				copies.push({
+					...a,
+					lorebookId: to,
+					entryId,
+					branchId: via(maps.branches, a.branchId),
+					historyEntryId: viaOrKept(maps.historyEntries, a.historyEntryId, opts),
+					fields: retag({ fields: remapAmendedFields(a.fields, maps) }, ["fields"], maps).fields
+				})
+			}
+			if (copies.length === 0) return
+			// One insert: the returned rows come back in the order of the values, which pairs each copy with its source.
+			const inserted = await tx
+				.insert(schema.entryAmendments)
+				.values(copies)
+				.returning({ id: schema.entryAmendments.id })
+			inserted.forEach((row, i) => maps.amendments.set(sources[i], row.id))
 		}
 	}),
 
@@ -816,13 +903,19 @@ export const LOREBOOK_TABLES: readonly LorebookTableSpec[] = [
 		lineScoped: true,
 		countAs: "castVersions",
 		copy: async (tx, from, to, maps, opts = {}) => {
+			const cv = schema.characterVersions
+			// A subset copy on a line takes the versions the session reads there at its head: the fork cut by date
+			// and the session cut, as `pickVersions` reads them.
+			const line = opts.only?.line
 			const rows = await tx
 				.select()
-				.from(schema.characterVersions)
+				.from(cv)
 				.where(
 					and(
-						eq(schema.characterVersions.lorebookId, from),
-						isNotNull(schema.characterVersions.castMemberId)
+						eq(cv.lorebookId, from),
+						isNotNull(cv.castMemberId),
+						line ? onLineAtSql(cv.branchId, { year: cv.year, month: cv.month, day: cv.day }, line) : undefined,
+						line ? sessionCutSql(cv, line) : undefined
 					)
 				)
 				.orderBy(asc(schema.characterVersions.id))
@@ -838,7 +931,12 @@ export const LOREBOOK_TABLES: readonly LorebookTableSpec[] = [
 									castMemberId,
 									lorebookId: to,
 									branchId: via(maps.branches, v.branchId),
-									historyEntryId: via(maps.historyEntries, v.historyEntryId),
+									remembersAsOfBranchId: viaOrKept(
+										maps.branches,
+										v.remembersAsOfBranchId,
+										opts
+									),
+									historyEntryId: viaOrKept(maps.historyEntries, v.historyEntryId, opts),
 									validFromMessageId: opts.keepTurnTies ? v.validFromMessageId : null
 								}
 							]
@@ -853,7 +951,8 @@ export const LOREBOOK_TABLES: readonly LorebookTableSpec[] = [
 	bookScoped(schema.castPresences, {
 		lineScoped: true,
 		countAs: "presences",
-		copy: async (tx, from, to, maps) => {
+		copy: async (tx, from, to, maps, opts) => {
+			if (opts?.only) return
 			const rows = await tx
 				.select()
 				.from(schema.castPresences)
@@ -1011,7 +1110,8 @@ export const LOREBOOK_TABLES: readonly LorebookTableSpec[] = [
 	// book delete takes them with the book row (cascade).
 	bookScoped(schema.lorebookTags, {
 		lineScoped: false,
-		copy: async (tx, from, to) => {
+		copy: async (tx, from, to, _maps, opts) => {
+			if (opts?.only) return
 			const tags = await tx
 				.select({ tagId: schema.lorebookTags.tagId })
 				.from(schema.lorebookTags)
@@ -1031,7 +1131,8 @@ export const LOREBOOK_TABLES: readonly LorebookTableSpec[] = [
 	// pair, copied once.
 	bookScoped(schema.dismissedDuplicatePairs, {
 		lineScoped: false,
-		copy: async (tx, from, to, maps) => {
+		copy: async (tx, from, to, maps, opts) => {
+			if (opts?.only) return
 			const rows = await tx
 				.select()
 				.from(schema.dismissedDuplicatePairs)
@@ -1055,7 +1156,8 @@ export const LOREBOOK_TABLES: readonly LorebookTableSpec[] = [
 	// again from the file's entries).
 	bookScoped(schema.bindingSuggestions, {
 		lineScoped: false,
-		copy: async (tx, from, to, maps) => {
+		copy: async (tx, from, to, maps, opts) => {
+			if (opts?.only) return
 			const rows = await tx
 				.select()
 				.from(schema.bindingSuggestions)
@@ -1116,7 +1218,8 @@ const POLYMORPHIC_TABLES = LOREBOOK_TABLES.filter(
  * every copied member takes a fresh tag (`maps.tags`) and the tags in the
  * copied text follow; a line whose name the target holds is renamed; and a
  * suggestion or sheet the target already has stays the target's. `opts`
- * default to the duplicate's rule: a copy is tied to no turn.
+ * default to the duplicate's rule: a copy is tied to no turn. With `opts.only`
+ * the copy is the subset it names (`CopyOptions.only`).
  */
 export async function copyLorebookTables(
 	tx: Db,
@@ -1131,11 +1234,12 @@ export async function copyLorebookTables(
 		entries,
 		historyEntries: entries,
 		scenes: new Map(),
+		amendments: new Map(),
 		spriteSets: new Map(),
 		tags: new Map()
 	}
 	for (const spec of LOREBOOK_TABLES) await spec.copy(tx, from, to, maps, opts)
-	for (const spec of LOREBOOK_TABLES) await spec.relink?.(tx, from, to, maps)
+	for (const spec of LOREBOOK_TABLES) await spec.relink?.(tx, from, to, maps, opts)
 	return maps
 }
 

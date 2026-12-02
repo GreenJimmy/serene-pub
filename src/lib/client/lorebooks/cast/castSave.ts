@@ -13,6 +13,7 @@
  * 4. **Deleting a member asks about their private lore** (ruling 4): kept
  *    lore becomes unassigned, and unassigned lore is narrator-visible.
  */
+import { v4 as uuid } from "uuid"
 import type { TypedSocket } from "$lib/client/sockets/typedSocket"
 import { awaitReply } from "$lib/client/utils/awaitReply"
 import { interestKey } from "$lib/shared/sockets/interest"
@@ -112,6 +113,120 @@ export function fileCastAmendment(
 		fallbackError: "The amendment could not be saved.",
 		match: (data) => isOurCastAmendment(data, params, seen)
 	})
+}
+
+/**
+ * Files a new cast version and waits for it to land. A create at a date the
+ * line already has a version at updates that row in place, so the row's id
+ * may be one already seen and its fields may hold more than were sent: the
+ * reply is the asker's own when it carries `laterVersions` and holds a row of
+ * this member on this line at the planned date.
+ */
+export function fileCastVersion(
+	socket: Pick<TypedSocket, "emit">,
+	target: CastAmendmentTarget,
+	planned: PlannedCastAmendment
+): Promise<Sockets.Amendments.Create.Response> {
+	const params = castAmendmentParams(target, planned)
+	return awaitReply({
+		socket,
+		event: "amendments:create",
+		params,
+		replyKey: interestKey("amendments:list", target.lorebookId),
+		errorEvent: "amendments:create:error",
+		// 🚧
+		fallbackError: "The version could not be saved.",
+		match: (data) => {
+			const list = data as Sockets.Amendments.List.Response
+			return (
+				list.lorebookId === target.lorebookId &&
+				list.laterVersions !== undefined &&
+				(list.cast ?? []).some(
+					(a) =>
+						a.castId === target.castId &&
+						(a.branchId ?? null) === (target.branchId ?? null) &&
+						a.year === params.year &&
+						(a.month ?? null) === (params.month ?? null) &&
+						(a.day ?? null) === (params.day ?? null)
+				)
+			)
+		}
+	}) as Promise<Sockets.Amendments.Create.Response>
+}
+
+/**
+ * Edits one cast version (its words, its date, or both) and waits for the
+ * reply to the asker's own update: a list that carries `laterVersions` and
+ * holds the row, at the date asked when one was sent.
+ */
+export function updateCastAmendment(
+	socket: Pick<TypedSocket, "emit">,
+	params: Sockets.Amendments.Update.Params
+): Promise<Sockets.Amendments.Update.Response> {
+	// A Memory save is refused in words the fold shows in place: its refusal
+	// carries this id, which keeps the catch-all toast quiet.
+	const memoryOnly =
+		params.memory !== undefined &&
+		params.fields === undefined &&
+		params.year === undefined &&
+		params.month === undefined &&
+		params.day === undefined
+	const requestId = params.memory ? uuid() : undefined
+	return awaitReply({
+		socket,
+		event: "amendments:update",
+		params: requestId ? { ...params, requestId } : params,
+		replyKey: interestKey("amendments:list", params.lorebookId),
+		errorEvent: "amendments:update:error",
+		matchError: requestId
+			? (data) =>
+					(data as { requestId?: string } | undefined)?.requestId ===
+					requestId
+			: undefined,
+		// 🚧
+		fallbackError: "The version could not be saved.",
+		match: (data) => {
+			const list = data as Sockets.Amendments.List.Response
+			if (list.lorebookId !== params.lorebookId) return false
+			if (list.laterVersions === undefined) return false
+			const row = (list.cast ?? []).find((a) => a.id === params.id)
+			// A member's base version is no row of the list: its Memory save is
+			// answered by the list carrying `laterVersions` alone.
+			if (!row) return memoryOnly
+			if (params.year !== undefined && row.year !== params.year)
+				return false
+			if (
+				params.month !== undefined &&
+				(row.month ?? null) !== params.month
+			)
+				return false
+			if (params.day !== undefined && (row.day ?? null) !== params.day)
+				return false
+			return true
+		}
+	}) as Promise<Sockets.Amendments.Update.Response>
+}
+
+/** Deletes one cast version and waits for the list to stop holding it. */
+export function deleteCastAmendment(
+	socket: Pick<TypedSocket, "emit">,
+	params: Sockets.Amendments.Delete.Params
+): Promise<Sockets.Amendments.Delete.Response> {
+	return awaitReply({
+		socket,
+		event: "amendments:delete",
+		params,
+		replyKey: interestKey("amendments:list", params.lorebookId),
+		errorEvent: "amendments:delete:error",
+		fallbackError: "The version could not be deleted.",
+		match: (data) => {
+			const list = data as Sockets.Amendments.List.Response
+			return (
+				list.lorebookId === params.lorebookId &&
+				!(list.cast ?? []).some((a) => a.id === params.id)
+			)
+		}
+	}) as Promise<Sockets.Amendments.Delete.Response>
 }
 
 /** How a member's field is named in a sentence. Unknown keys read as themselves. */
@@ -219,7 +334,11 @@ const CAST_FIELD_WORDS: Record<string, string> = {
 	postHistoryInstructions: "the post-history instructions",
 	creatorNotes: "the creator notes",
 	likeness: "the likeness",
-	retold: "what is retold here"
+	retold: "what is retold here",
+	// 🚧 The member's own name, nickname and voice in this book.
+	ownName: "the name in this book",
+	ownNickname: "the nickname in this book",
+	timbre: "the voice"
 }
 
 export function castFieldWord(field: string): string {

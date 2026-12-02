@@ -36,7 +36,7 @@
  * session's own book is an own-book landing: written there directly, forking no line.
  */
 
-import { and, desc, eq, inArray, or, sql } from "drizzle-orm"
+import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm"
 import {
 	getRuleset,
 	i18nText,
@@ -70,6 +70,7 @@ import {
 } from "./zones"
 import type { EngineInput, ZoneEntry } from "./types"
 import type { ImprintAnchor } from "$lib/server/lorebooks/imprints"
+import { castMemberLockedAgainstRuns, entryLockedAgainstRuns } from "$lib/shared/lorebooks/runLocks"
 
 type Db = any
 
@@ -390,6 +391,7 @@ async function rowForSide(
 				and(
 					inArray(R.lorebookId, r.books),
 					eq(R.status, "active"),
+					isNull(R.knowledgeKind),
 					c.fromNodeId != null
 						? eq(R.fromNodeId, c.fromNodeId)
 						: eq(R.fromEntryId, c.fromEntryId!),
@@ -722,11 +724,19 @@ async function writeColumn(
 	if (target === "entry-field") {
 		if (at.entryId == null) return "no entry behind it"
 		const [row] = await db
-			.select({ fields: schema.lorebookEntries.fields, lorebookId: schema.lorebookEntries.lorebookId })
+			.select({
+				fields: schema.lorebookEntries.fields,
+				lorebookId: schema.lorebookEntries.lorebookId,
+				typeId: schema.lorebookEntries.typeId,
+				title: schema.lorebookEntries.title,
+				entryLock: schema.lorebookEntries.entryLock
+			})
 			.from(schema.lorebookEntries)
 			.where(eq(schema.lorebookEntries.id, at.entryId))
 			.limit(1)
 		if (!row) return "its entry is gone"
+		// A locked entry is left as it is: no field is written.
+		if (entryLockedAgainstRuns(row)) return `its entry '${row.title ?? `entry ${at.entryId}`}' is locked`
 		const fields = isRecord(row.fields) ? row.fields : {}
 		await db
 			.update(schema.lorebookEntries)
@@ -746,6 +756,24 @@ async function writeColumn(
 				fields[field],
 				value
 			)
+			// The Edit history's row, on the handle of the write.
+			const { recordEntryRedline } = await import("$lib/server/lorebooks/redlines")
+			const { routineRunOf } = await import("$lib/server/pipelines/routines/runs")
+			const entry = { id: at.entryId, typeId: row.typeId }
+			await recordEntryRedline(db, {
+				before: { ...entry, fields },
+				after: { ...entry, fields: { ...fields, [field]: value } },
+				named: [field],
+				cause: "routine",
+				by: {
+					run: {
+						sessionId: anchor.sessionId,
+						messageId: anchor.messageId,
+						runId: anchor.runId,
+						shownAs: routineRunOf(runId)?.shownAs?.name ?? null
+					}
+				}
+			})
 		}
 		return null
 	}
@@ -911,12 +939,19 @@ export async function writeLandings(
 		// 🚧 ★5: else, for the attached book, the notes' rule-fed overlay.
 		const entryId = l.entry.entryId!
 		const [entry] = await db
-			.select({ lorebookId: schema.lorebookEntries.lorebookId })
+			.select({
+				lorebookId: schema.lorebookEntries.lorebookId,
+				title: schema.lorebookEntries.title,
+				entryLock: schema.lorebookEntries.entryLock
+			})
 			.from(schema.lorebookEntries)
 			.where(eq(schema.lorebookEntries.id, entryId))
 			.limit(1)
 		fact.entryId = entryId
 		if (!entry) fact.skipped = "its entry is gone"
+		// A locked entry takes nothing from a run: neither in place nor on the notes' overlay.
+		else if (entryLockedAgainstRuns(entry))
+			fact.skipped = `its entry '${entry.title ?? `entry ${entryId}`}' is locked`
 		else if (
 			entry.lorebookId !== r.target.lorebookId &&
 			r.target.route === "own-book" &&
@@ -1031,7 +1066,9 @@ export async function writeAttributeLandings(
 		) {
 			const cols = {
 				id: schema.lorebookBindings.id,
-				lorebookId: schema.lorebookBindings.lorebookId
+				lorebookId: schema.lorebookBindings.lorebookId,
+				name: schema.lorebookBindings.name,
+				castMemberLock: schema.lorebookBindings.castMemberLock
 			}
 			// The member in the book written to, else 🚧 (★5) in the attached book the notes overlay.
 			const [b] =
@@ -1065,7 +1102,10 @@ export async function writeAttributeLandings(
 				b.lorebookId !== r.target.lorebookId &&
 				r.target.route === "own-book" &&
 				b.lorebookId === r.attachedId
-			if (overlaid) {
+			// A locked member's state is left as it is, in the book and in the notes overlay alike.
+			if (b && castMemberLockedAgainstRuns(b))
+				fact.skipped = `its cast member '${b.name ?? `cast member ${b.id}`}' is locked`
+			else if (overlaid) {
 				if (typeof value !== "string" || !NODE_STATES.has(value))
 					fact.skipped = `'${String(value)}' is no state a cast member is in`
 				else {

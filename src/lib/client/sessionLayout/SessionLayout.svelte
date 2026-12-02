@@ -58,6 +58,8 @@
 		manager: SurfaceManager
 		sessionId: number | null
 		session?: unknown
+		/** False while the session's book keeps no timeline: the conversation draws no story date. */
+		storyDates?: boolean
 		/**
 		 * 🚧 What core's conversation widget is told about the session (C0b):
 		 * its `session_full.v1`, granted to that one widget.
@@ -90,6 +92,12 @@
 		actions?: ActionsV1
 		/** The page's routing for a press — core's verbs and its own fire (W4). */
 		actionDispatch?: ActionDispatch
+		/**
+		 * Out: the channels a placed Turn line draws its next-up half for (empty
+		 * when none is established), for the page's Actions row. Cleared when
+		 * this layout goes.
+		 */
+		turnLineChannels?: readonly string[]
 		onFrameAction?: (
 			fn: string,
 			messageId?: number,
@@ -103,6 +111,7 @@
 		manager,
 		sessionId,
 		session,
+		storyDates = true,
 		conversationDossier = null,
 		viewerId = null,
 		annex = {},
@@ -126,6 +135,7 @@
 		onLayoutSettings,
 		actions,
 		actionDispatch,
+		turnLineChannels = $bindable([]),
 		onFrameAction
 	}: Props = $props()
 
@@ -174,6 +184,12 @@
 		},
 		widgetLabel: (id) => flow.widgetLabel(id)
 	})
+	$effect(() => {
+		const list = model.nextUpChannels
+		untrack(() => (turnLineChannels = list))
+		return () => untrack(() => (turnLineChannels = []))
+	})
+
 	const flow = createWidgetSettingsFlow({
 		get manager() {
 			return manager
@@ -354,6 +370,7 @@
 		{manager}
 		{sessionId}
 		{session}
+		{storyDates}
 		{actions}
 		{actionDispatch}
 		{onFrameAction}

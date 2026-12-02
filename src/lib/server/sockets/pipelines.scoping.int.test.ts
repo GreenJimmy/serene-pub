@@ -117,6 +117,20 @@ async function firstWritableOptionId(userId: number) {
 	return option.id
 }
 
+/** The registration rows of a session that hold step values — the one store a session's own values live in. */
+const sessionValueRows = async (sessionId: number) =>
+	(
+		await testDb
+			.select()
+			.from(schema.registrations)
+			.where(
+				and(
+					eq(schema.registrations.scopeKind, "session"),
+					eq(schema.registrations.scopeRef, String(sessionId))
+				)
+			)
+	).filter((r) => r.values != null)
+
 describe("a session id from the client is not a capability", () => {
 	test("a stranger's edit with someone else's session id writes nowhere", async () => {
 		const { pipelinesSetOption } = await import("./pipelines")
@@ -175,17 +189,22 @@ describe("a session id from the client is not a capability", () => {
 			noopEmit
 		)
 
-		const rows = await testDb
-			.select()
-			.from(schema.pipelineNodeOverrides)
-			.where(
-				and(
-					eq(schema.pipelineNodeOverrides.scopeKind, "session"),
-					eq(schema.pipelineNodeOverrides.scopeId, ownersSessionId)
+		// Written to the session's registration values, not an override row.
+		const rows = await sessionValueRows(ownersSessionId)
+		expect(rows.length).toBeGreaterThan(0)
+		for (const r of rows)
+			expect(JSON.stringify(r.values)).toContain("only in my session")
+		expect(
+			await testDb
+				.select()
+				.from(schema.pipelineNodeOverrides)
+				.where(
+					and(
+						eq(schema.pipelineNodeOverrides.scopeKind, "session"),
+						eq(schema.pipelineNodeOverrides.scopeId, ownersSessionId)
+					)
 				)
-			)
-		expect(rows).toHaveLength(1)
-		expect(rows[0].value).toBe("only in my session")
+		).toHaveLength(0)
 	})
 })
 
@@ -263,16 +282,7 @@ describe("a session's creation pipeline (owner ruling 2026-09-30)", () => {
 		return option
 	}
 
-	const sessionRows = () =>
-		testDb
-			.select()
-			.from(schema.pipelineNodeOverrides)
-			.where(
-				and(
-					eq(schema.pipelineNodeOverrides.scopeKind, "session"),
-					eq(schema.pipelineNodeOverrides.scopeId, adventureSessionId)
-				)
-			)
+	const sessionRows = () => sessionValueRows(adventureSessionId)
 
 	test("is listed last, marked as the creation pipeline, and says whether creation is over", async () => {
 		const { sessionPipelines } = await import(
@@ -378,7 +388,10 @@ describe("a session's creation pipeline (owner ruling 2026-09-30)", () => {
 		} finally {
 			markCreated(adventureSessionId)
 		}
-		expect(await sessionRows()).toHaveLength(1)
+		const rows = await sessionRows()
+		expect(rows.length).toBeGreaterThan(0)
+		for (const r of rows)
+			expect(JSON.stringify(r.values)).toContain(JSON.stringify(value))
 	})
 
 	test("after creation the card names the create spec that ran, not what the binding resolves to now", async () => {
@@ -554,6 +567,26 @@ describe("the management view is admin-only", () => {
 		expect(res.spec?.versions?.length).toBeGreaterThan(0)
 		expect(res.spec.versions[0].canonicalHash).toBeTruthy()
 		expect(res.spec.versions[0].nodeCount).toBeGreaterThan(0)
+	})
+
+	test("the page's name reads in words when the stored name is the id's last segment", async () => {
+		const { pipelinesDetail } = await import("./pipelines")
+		const [row] = await testDb
+			.select()
+			.from(schema.pipelineSpecs)
+			.where(eq(schema.pipelineSpecs.slug, STORY_RESPOND_SPEC_ID))
+		const tail = STORY_RESPOND_SPEC_ID.split("/").pop()!
+		await testDb.update(schema.pipelineSpecs).set({ name: tail }).where(eq(schema.pipelineSpecs.id, row.id))
+		try {
+			const res: any = await pipelinesDetail.handler(
+				socketFor(admin.id, true),
+				{ slug: STORY_RESPOND_SPEC_ID },
+				noopEmit
+			)
+			expect(res.spec.name).toBe(tail.replace(/-/g, " ").replace(/^./, (c) => c.toUpperCase()))
+		} finally {
+			await testDb.update(schema.pipelineSpecs).set({ name: row.name }).where(eq(schema.pipelineSpecs.id, row.id))
+		}
 	})
 })
 
@@ -1232,6 +1265,9 @@ describe("the builder's structural payload", () => {
 		expect([...new Set(reads.map((n: any) => n.clauseChain))].sort()).toEqual([
 			"cast",
 			"characterLore",
+			// 2026-11-12 (sense-prm): the summaries of earlier scenes, read as
+			// data; Assemble decides which show.
+			"earlierScenes",
 			// Spec 1.18.0: the entity mechanism, a third way of retrieving lore —
 			// by the names the scene is using rather than by an author's keys.
 			"entities",

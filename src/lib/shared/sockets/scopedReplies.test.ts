@@ -37,6 +37,7 @@ const LOREBOOK_FAMILIES = [
 	"bindingCheck:",
 	"scenes:",
 	"narrativeGraph:",
+	"entryKnowledge:",
 	// The summarize modal's run, which writes lore (Phase D).
 	"sessions:summarize:"
 ] as const
@@ -56,6 +57,7 @@ const SCOPE_PATHS = {
 	"lorebooks:setCalendar": ["lorebookId"],
 	"lorebooks:setClock": ["lorebookId"],
 	"lorebooks:lines": ["lorebookId"],
+	"lorebooks:lineSpans": ["lorebookId"],
 	"entries:list": ["lorebookId"],
 	"entries:counts": ["lorebookId"],
 	"entries:types": ["lorebookId"],
@@ -65,9 +67,20 @@ const SCOPE_PATHS = {
 	"entries:delete": ["lorebookId"],
 	"entries:create": ["entry", "lorebookId"],
 	"entries:update": ["entry", "lorebookId"],
+	"entries:earmark": ["lorebookId"],
+	"entries:redlines": ["lorebookId"],
+	"entries:restoreRedline": ["lorebookId"],
+	"entries:clearRedlines": ["lorebookId"],
+	"entries:redlineCount": ["lorebookId"],
+	"scenes:redlines": ["lorebookId"],
+	"scenes:restoreRedline": ["lorebookId"],
+	"characterVersions:redlines": ["characterVersionId"],
+	"characterVersions:restoreRedline": ["characterVersionId"],
+	"characterVersions:clearRedlines": ["characterVersionId"],
 	"entries:iterateNext": ["entry", "lorebookId"],
 	"entries:updatePositions": ["lorebookId"],
 	"amendments:list": ["lorebookId"],
+	"amendments:moveDownTheTree": ["lorebookId"],
 	"bindingSuggestions:list": ["lorebookId"],
 	"bindingCheck:result": ["sessionId"],
 	"scenes:listByLorebook": ["lorebookId"],
@@ -89,6 +102,9 @@ const SCOPE_PATHS = {
 	"narrativeGraph:list": ["lorebookId"],
 	"narrativeGraph:duplicateCandidates": ["lorebookId"],
 	"narrativeGraph:listMergeLogs": ["lorebookId"],
+	"entryKnowledge:list": ["lorebookId"],
+	"entryKnowledge:setCommonKnowledge": ["lorebookId"],
+	"entryKnowledge:setTie": ["lorebookId"],
 	"sessions:summarize:progress": ["sessionId"],
 	"sessions:summarize:complete": ["sessionId"]
 } as const satisfies Partial<

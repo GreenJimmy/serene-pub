@@ -249,6 +249,7 @@ describe("a scene closes", () => {
 			.select()
 			.from(schema.sessions)
 			.where(eq(schema.sessions.id, w.session.id))
+		// Apply settles through the newest applied turn; the scene-close settle is one scene behind.
 		expect(row!.settledMessageId).toBe(w.lines[0]!.id)
 	})
 
@@ -316,7 +317,7 @@ describe("a scene closes", () => {
 			every: 10
 		})
 		expect(boundaries).toEqual([
-			{ at: next.id, trigger: "dayCrossed", reason: "the day changed" }
+			{ at: next.id, trigger: "dayCrossed", reason: "the day changed", channel: "main" }
 		])
 		const placed = await proposeJudgedSceneCue(asDb(), {
 			sessionId: w.session.id,

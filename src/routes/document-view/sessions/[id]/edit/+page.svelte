@@ -2,6 +2,7 @@
 	import { withoutShared } from "$lib/shared/utils/sharedRows"
 	import { seatCardAsShown } from "$lib/client/components/sessionPage/projections/characters"
 	import { onMount, getContext } from "svelte"
+	import EditSessionForm from "$lib/client/components/sessionForms/EditSessionForm.svelte"
 	import PipelineCards from "$lib/client/components/sessionForms/PipelineCards.svelte"
 	import { page } from "$app/state"
 	import { goto } from "$app/navigation"
@@ -14,6 +15,7 @@
 	import { interestKey } from "$lib/shared/sockets/interest"
 	import { announce } from "$lib/client/accessibility/state.svelte"
 	import { changedGenreFields } from "$lib/client/components/sessionForms/genreFieldsPatch"
+	import { offersScenario } from "$lib/client/components/sessionForms/scenarioField"
 
 	const socket = useTypedSocket()
 	const sessionId = $derived(Number(page.params.id))
@@ -22,6 +24,7 @@
 
 	let session: Sockets.Sessions.Get.Response["session"] | undefined = $state()
 	let loaded = $state(false)
+	let showGuestForm = $state(true)
 	let notFound = $state(false)
 	let error = $state("")
 	let saving = $state(false)
@@ -29,6 +32,9 @@
 
 	let name = $state("")
 	let scenario = $state("")
+	/** The scenario text as loaded; the field stays while it is non-empty. */
+	let storedScenario = $state("")
+	let genresLoaded = $state(false)
 	// Turn order (19 §5): the strategies this session's genre offers and the
 	// session's rebound choice; "" inherits the reply pipeline's own pin.
 	// Applied on Save through its own event, beside the row update.
@@ -58,6 +64,13 @@
 	const fieldDecls = $derived(
 		((genres.find((g: any) => g.genreId === (session as any)?.genreId) as any)?.shape
 			?.fields ?? {}) as Record<string, FieldDecl>
+	)
+	/** `undefined` until the genres arrive; `null` when this genre is not among them. */
+	const scenarioShape = $derived(
+		genresLoaded
+			? ((genres.find((g: any) => g.genreId === (session as any)?.genreId) as any)
+					?.shape ?? null)
+			: undefined
 	)
 	const textOf = (v: unknown): string =>
 		typeof v === "string"
@@ -121,11 +134,37 @@
 	$effect(() => {
 		if (
 			!usersListRequested &&
+			userCtx.user?.isAdmin &&
 			systemSettingsCtx.settings?.isAccountsEnabled
 		) {
 			usersListRequested = true
 			socket.emit("users:list", {})
 		}
+	})
+
+	/**
+	 * A member owner adds guests from the people they can message, so the
+	 * picker and its request exist only while the pub's Messages are on
+	 * (`conversations:people` throws with them off, and the server refuses the
+	 * add the same way). An administrator reads `users:list` above and is not
+	 * held to the switch. Same rule as the session form's `canAddGuests`.
+	 */
+	const memberCanAddGuests = $derived(
+		!!session &&
+			!isGuest &&
+			!userCtx.user?.isAdmin &&
+			systemSettingsCtx.settings?.messagingEnabled !== false
+	)
+	const canAddGuests = $derived(
+		!isGuest &&
+			(!!userCtx.user?.isAdmin ||
+				systemSettingsCtx.settings?.messagingEnabled !== false)
+	)
+
+	$effect(() => {
+		if (!memberCanAddGuests || !systemSettingsCtx.settings?.isAccountsEnabled)
+			return
+		return requestWithInterest("conversations:people", {}, handlePeople)
 	})
 
 	function load() {
@@ -246,6 +285,7 @@
 		session = c
 		name = c.name || ""
 		scenario = c.scenario || ""
+		storedScenario = c.scenario || ""
 		tags = c.tags || []
 		// Each seat's card as its cast member shows it.
 		selectedCharacters = (c.sessionCharacters || []).map((cc) =>
@@ -258,6 +298,7 @@
 	$effect(() =>
 		requestWithInterest("sessions:genres", {}, (res: Sockets.Sessions.Genres.Response) => {
 			genres = res.genres ?? []
+			genresLoaded = true
 		})
 	)
 
@@ -300,6 +341,10 @@
 	}
 	function handleUsersList(msg: any) {
 		allUsers = msg.users || []
+	}
+	/** The member-facing roster: the same rows, fewer columns. */
+	function handlePeople(msg: { people: SelectUser[] | unknown[] }) {
+		allUsers = (msg.people as SelectUser[]) || []
 	}
 
 	/**
@@ -376,23 +421,22 @@
 	<title>Edit session — Document View — Serene Pub</title>
 </svelte:head>
 
-<h1>Edit session</h1>
+<h1>{isGuest ? "Participants" : "Edit session"}</h1>
 <p><a href="/document-view/sessions">Back to Sessions</a></p>
 
 {#if !loaded}
 	<p>Loading…</p>
 {:else if notFound}
 	<p>Session not found, or you don't have access to it.</p>
+{:else if isGuest}
+	<!-- A guest has the participants view, not the owner's form: the same
+	     one the dock gives them. -->
+	<EditSessionForm
+		editSessionId={sessionId}
+		bind:showEditSessionForm={showGuestForm}
+		onClose={() => goto(`/document-view/sessions/${sessionId}`)}
+	/>
 {:else}
-	{#if isGuest}
-		<div class="a11y-status">
-			<p>
-				You're a guest in this session. You can manage characters and
-				personas below — session name, scenario, tags, and reply
-				strategy can only be changed by the session owner.
-			</p>
-		</div>
-	{/if}
 	{#if error}
 		<div class="a11y-status a11y-status-error" role="alert">
 			<p class="a11y-error-text">{error}</p>
@@ -538,7 +582,7 @@
 				<p class="a11y-hint">
 					Other users who can view and participate in this session.
 				</p>
-				{#if !isGuest}
+				{#if canAddGuests}
 					<div class="a11y-inline-add">
 						<select
 							bind:value={addGuestId}
@@ -646,14 +690,16 @@
 			</div>
 		{/each}
 
-		<div class="a11y-field">
-			<label for="a11y-session-scenario">Scenario</label>
-			<textarea
-				id="a11y-session-scenario"
-				bind:value={scenario}
-				disabled={saving || isGuest}
-			></textarea>
-		</div>
+		{#if offersScenario(scenarioShape, storedScenario)}
+			<div class="a11y-field">
+				<label for="a11y-session-scenario">Scenario</label>
+				<textarea
+					id="a11y-session-scenario"
+					bind:value={scenario}
+					disabled={saving || isGuest}
+				></textarea>
+			</div>
+		{/if}
 
 		<div class="a11y-field">
 			<label for="a11y-session-tag-input">Tags</label>

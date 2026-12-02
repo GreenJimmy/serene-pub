@@ -24,9 +24,16 @@
 	import { UnsavedEdits } from "$lib/client/forms/unsavedEdits.svelte"
 	import * as Icons from "@lucide/svelte"
 	import { goto } from "$app/navigation"
+	import { useTypedSocket } from "$lib/client/sockets/loadSockets.client"
+	import { awaitReply } from "$lib/client/utils/awaitReply"
 	import { appletLauncher } from "$lib/client/sessions/appletRows"
-	import type { SessionCreationMode } from "@serene-pub/sdk"
+	import { STORY_CALENDAR_PRESETS, type SessionCreationMode } from "@serene-pub/sdk"
+	import FieldHelp from "$lib/client/components/FieldHelp.svelte"
+	import StoryDateField from "$lib/client/components/inputs/StoryDateField.svelte"
+	import SettingSwitch from "$lib/client/components/admin/pub/SettingSwitch.svelte"
+	import { displayTimeZone } from "$lib/client/utils/realTime.svelte"
 	import CreationModePicker from "./CreationModePicker.svelte"
+	import { followableSessions } from "./creationModes"
 	import {
 		declareInterest,
 		requestWithInterest
@@ -47,7 +54,12 @@
 	import NewLorebookDialog from "../lorebookForms/NewLorebookDialog.svelte"
 	import StarterKitPicker from "../lorebookForms/StarterKitPicker.svelte"
 	import SessionLorebookReading from "./SessionLorebookReading.svelte"
-	import type { StoryClock } from "$lib/shared/lorebooks/storyDate"
+	import {
+		dateProblem,
+		formatDate,
+		readStoryCalendar,
+		type StoryClock
+	} from "$lib/shared/lorebooks/storyDate"
 	import {
 		isStarterKit,
 		KIT_SESSION_NOTE,
@@ -59,6 +71,7 @@
 	import StartAskField from "./StartAskField.svelte"
 	import AdvancedHiddenLine from "$lib/client/components/AdvancedHiddenLine.svelte"
 	import { showsAdvancedControls } from "$lib/client/advancedControls"
+	import { offersScenario } from "./scenarioField"
 	import type { RulesChoice } from "$lib/shared/rulesets/rulesOffer"
 	import {
 		autoSessionName,
@@ -219,6 +232,16 @@
 	let surfacedBranchId = $state<number | null>(null)
 	let surfacedClock = $state<StoryClock | null>(null)
 	let creating = $state(false)
+	/**
+	 * 🚧 Where a new session on the chosen lorebook starts (`lorebooks:storyTime`'s
+	 * `start`): shown as one line under the book. `Change` opens the book's line
+	 * and clock control, held here as a draft; `asks` (today does not fit the
+	 * calendar) opens it and makes the date required.
+	 */
+	let startTime = $state.raw<Sockets.Lorebooks.BookStoryTime | null>(null)
+	let startChangeOpen = $state(false)
+	let startBranchId = $state<number | null>(null)
+	let startClock = $state<StoryClock | null>(null)
 	/** 🚧 M2c: the person chose the generic start form for an applet genre ("Use the start form"). */
 	let genericForm = $state(false)
 	/** 🚧 M2c: an applet's request collapses to a one-press confirm until "Change…". */
@@ -417,12 +440,13 @@
 	)
 	/**
 	 * 🚧 M3b: the genre seats its cast from the attached lorebook at create (`shape.castFromLorebook`) — said in
-	 * the confirm only when it will happen: the switch field (absent = always on) is on, and a book is chosen
-	 * (the server seats only from an attached book).
+	 * the confirm only when it will happen: the switch field (absent = always on) is on, and a lorebook or a
+	 * starter lorebook is chosen (the server seats from the attached book, else its starter copy).
 	 */
 	const seatsCastFromBook = $derived.by(() => {
 		const seat = flow.shape?.castFromLorebook
-		if (!seat || flow.fields.lorebookId == null) return false
+		if (!seat || (flow.fields.lorebookId == null && !flow.starterKit))
+			return false
 		if (!seat.field) return true
 		// The server's rule, read off what Start will actually SEND (unanswered
 		// start-form questions are dropped): the sent value, else the declared
@@ -822,6 +846,57 @@
 			surfacedClock = null
 		})
 	})
+	/** The chosen lorebook whose start date is told: dated, and the mode starts on it. */
+	const startDateBook = $derived.by(() => {
+		if (flow.mode !== "new" && flow.mode !== "new-world") return null
+		const id = flow.fields.lorebookId
+		if (id == null) return null
+		const book =
+			lorebookOptions.find((l) => l.id === id) ??
+			sharedSurfacedList.find((l) => l.id === id)
+		if (!book || book.timelineEnabled === false) return null
+		return { id, name: book.name || "Untitled lorebook" }
+	})
+	const startDateId = $derived(startDateBook?.id ?? null)
+	$effect(() => {
+		const id = startDateId
+		untrack(() => {
+			startTime = null
+			startChangeOpen = false
+			startBranchId = null
+			startClock = null
+		})
+		if (id == null) return
+		return requestWithInterest("lorebooks:storyTime", { lorebookId: id }, (msg) => {
+			if (msg.lorebookId !== id) return
+			startTime = msg
+			if (!startChangeOpen && msg.start) startBranchId = msg.start.branchId
+		})
+	})
+	const startCause = $derived(startTime?.start?.cause ?? null)
+	/** The control is the draft's: open on `Change`, always open on `asks`; the own surfaced book's Branch-off shows its own. */
+	const startControlShown = $derived(
+		startDateBook != null &&
+			!(ownSurfacedChosen && surfacedStart === "branch-off") &&
+			(startCause === "asks" || (startChangeOpen && startCause != null))
+	)
+	const startDateWords = $derived.by(() => {
+		const start = startTime?.start
+		if (!start?.date) return null
+		return formatDate(start.date, readStoryCalendar(startTime?.calendar ?? null))
+	})
+	/** `asks`: Start waits for a date that lands on the calendar. */
+	const startDateMissing = $derived.by(() => {
+		if (startDateBook == null || startCause !== "asks") return false
+		const c =
+			ownSurfacedChosen && surfacedStart === "branch-off"
+				? surfacedClock
+				: startClock
+		if (!c) return true
+		return (
+			dateProblem(c, readStoryCalendar(startTime?.calendar ?? null)) !== null
+		)
+	})
 	/** Start in the copy mode on a surfaced book. */
 	function chooseSurfacedBook(id: number) {
 		touch()
@@ -842,6 +917,94 @@
 	const noLorebookChosen = $derived(
 		flow.fields.lorebookId == null && !flow.starterKit
 	)
+	// ── 🚧 Story time for the session's own new notes (nothing chosen) ──
+	/** The switch's draft: starts at the preset's resolved default, starts over with the preset. */
+	let notesTimeline = $state(false)
+	/** The genre mandates a timeline: the server says so on the preset row (`timelineRequired`). */
+	const notesTimelineRequired = $derived(flow.preset?.timelineRequired === true)
+	/** The block is drawn: own new notes in `new` mode, advanced controls or not. */
+	const notesTimelineShown = $derived(flow.mode === "new" && noLorebookChosen)
+	const notesTimeOn = $derived(
+		notesTimelineShown && (notesTimelineRequired || notesTimeline)
+	)
+	const realCalendar = STORY_CALENDAR_PRESETS.find(
+		(p) => p.id === "real-calendar"
+	)!.calendar
+	/** Today in the account's (else the browser's) time zone; sent with Start, so what is on screen is what is stored. */
+	function todayParts() {
+		const parts = (timeZone?: string) =>
+			new Intl.DateTimeFormat("en-US", {
+				...(timeZone ? { timeZone } : {}),
+				year: "numeric",
+				month: "numeric",
+				day: "numeric"
+			}).formatToParts(new Date())
+		let p: Intl.DateTimeFormatPart[]
+		try {
+			p = parts(displayTimeZone())
+		} catch {
+			p = parts()
+		}
+		const n = (t: string) => Number(p.find((x) => x.type === t)?.value)
+		return { year: n("year"), month: n("month"), day: n("day") }
+	}
+	/** Read at mount and again when Start is pressed, so a day that rolled over is the new day. */
+	let notesToday = $state(todayParts())
+	const notesTodayWords = $derived(formatDate(notesToday, realCalendar))
+	let notesChangeOpen = $state(false)
+	let notesValue = $state<StoryClock | null>(null)
+	/** The date field's own sentence; null while the typed day stands. */
+	let notesFieldProblem = $state<string | null>(null)
+	/** The typed day, whole or not: the field holds it whenever a year exists. */
+	const notesClock = $derived<StoryClock | null>(
+		notesChangeOpen && notesValue
+			? {
+					year: notesValue.year,
+					month: notesValue.month ?? null,
+					day: notesValue.day ?? null,
+					hour: null,
+					minute: null
+				}
+			: null
+	)
+	const notesDateProblem = $derived(notesChangeOpen ? notesFieldProblem : null)
+	/** Change is open and the day is missing or does not land: Start waits. */
+	const notesDateMissing = $derived(
+		notesTimelineShown &&
+			notesTimeOn &&
+			notesChangeOpen &&
+			(notesClock === null || notesDateProblem !== null)
+	)
+	/** The date shown and sent: the picked day, else today. */
+	const notesPicked = $derived(
+		notesClock !== null && notesDateProblem === null ? notesClock : null
+	)
+	const notesPickedWords = $derived(
+		notesPicked ? formatDate(notesPicked, realCalendar) : ""
+	)
+	function openNotesChange() {
+		touch()
+		notesValue = null
+		notesFieldProblem = null
+		notesChangeOpen = true
+	}
+	// The switch starts over with the preset.
+	$effect(() => {
+		void flow.preset?.id
+		untrack(() => {
+			notesTimeline = flow.preset?.timelineDefault === true
+		})
+	})
+	// The draft day and Change close when story time is off, a lorebook or kit is chosen, or the mode moves.
+	$effect(() => {
+		if (notesTimeOn) return
+		untrack(() => {
+			notesChangeOpen = false
+			notesValue = null
+			notesFieldProblem = null
+		})
+	})
+
 	/** On screen once everything above it has an answer, like the Name card. */
 	const showLorebook = $derived(
 		genreAnswered &&
@@ -936,9 +1099,69 @@
 		releaseLorebookCreate = null
 	}
 
+	/**
+	 * 🚧 The timeline offer under the chosen lorebook's row: shown when the chosen
+	 * preset starts a session's lorebook with a timeline (`timelineDefault`, resolved
+	 * by the server) and that lorebook keeps none. Copy mode never touches the
+	 * original; an own lorebook attached directly may be switched here; a provided
+	 * or read-only one stays as it is.
+	 */
+	function timelineOfferFor(
+		l: LorebookOption
+	): "copy" | "switch" | "fixed" | null {
+		if (flow.preset?.timelineDefault !== true) return null
+		if (flow.fields.lorebookId !== l.id) return null
+		if (l.timelineEnabled !== false) return null
+		if (flow.mode === "new-world") return "copy"
+		const row = l as { provided?: unknown; readOnly?: unknown }
+		return l.bookAccess === "owner" && !row.readOnly && !row.provided
+			? "switch"
+			: "fixed"
+	}
+	const timelineSocket = useTypedSocket()
+	let timelineSavingId = $state<number | null>(null)
+	let timelineError = $state<{ id: number; text: string } | null>(null)
+	async function switchTimelineOn(lorebookId: number) {
+		const requestId = uuid()
+		timelineSavingId = lorebookId
+		timelineError = null
+		try {
+			await awaitReply({
+				socket: timelineSocket,
+				event: "lorebooks:update",
+				params: {
+					lorebook: { id: lorebookId },
+					timelineEnabled: true,
+					requestId
+				},
+				errorEvent: "lorebooks:update:error",
+				fallbackError: "The timeline could not be changed.",
+				match: (data) => data?.requestId === requestId,
+				matchError: (data) =>
+					(data as { requestId?: string } | undefined)?.requestId ===
+					requestId
+			})
+			// The reply is the proof: the held row follows it at once.
+			lorebookList = lorebookList.map((b) =>
+				b.id === lorebookId ? { ...b, timelineEnabled: true } : b
+			)
+		} catch (err) {
+			timelineError = {
+				id: lorebookId,
+				text:
+					err instanceof Error && err.message
+						? err.message
+						: "The timeline could not be changed."
+			}
+		} finally {
+			timelineSavingId = null
+		}
+	}
+
 	function createLorebook(details: {
 		name: string
 		primaryRuleset?: string
+		timelineEnabled?: boolean
 		starterKit?: Sockets.StarterKits.Ref
 	}) {
 		const name = details.name.trim()
@@ -958,6 +1181,9 @@
 			{
 				name,
 				requestId,
+				...(details.timelineEnabled !== undefined
+					? { timelineEnabled: details.timelineEnabled }
+					: {}),
 				...(details.starterKit
 					? { starterKit: details.starterKit }
 					: details.primaryRuleset
@@ -1117,23 +1343,44 @@
 	})
 
 	/**
-	 * The Scenario box, revealed rather than standing.
-	 *
-	 * Every genre's session row has a scenario column and every one of them
-	 * takes it, so the question is not whether the field exists but whether
-	 * this session wants one — and most do not. A textarea left empty on most
-	 * starts reads as a step that has been skipped; a text action reads as an
-	 * offer. Once opened it stays open, so clearing the text does not take the
-	 * box away mid-edit, and a preset that filled one opens it because there is
-	 * already something to see.
+	 * The Scenario box. It is offered when the genre declares a scenario or the
+	 * start already holds text (typed, or filled by a preset), whatever the genre
+	 * declares. It is revealed by *Add a scenario* rather than standing; once
+	 * opened, or once text has been put in it (by a preset or a genre switch),
+	 * it stays for the rest of the form's life, so clearing the text does not
+	 * take the box away mid-edit.
 	 */
 	let scenarioOpen = $state(false)
-	const showScenario = $derived(scenarioOpen || !!flow.fields.scenario)
+	/** Remembers that the field held text, not what it holds now. */
+	let scenarioFilled = $state(false)
+	$effect(() => {
+		if ((flow.fields.scenario ?? "").trim() !== "") scenarioFilled = true
+	})
+	const showScenario = $derived(
+		scenarioOpen || scenarioFilled || !!flow.fields.scenario
+	)
+	/** `undefined` until the genres have arrived, so the offer never flashes. */
+	const scenarioOffered = $derived(
+		scenarioFilled ||
+			offersScenario(
+				flow.rawGenres.length ? flow.shape : undefined,
+				flow.fields.scenario
+			)
+	)
 
-	const canStart = $derived(flow.canStart && !creating)
+	const canStart = $derived(
+		flow.canStart && !creating && !startDateMissing && !notesDateMissing
+	)
 	/** Why Start is grey, said under it (less-confusing E1); none while the
 	 *  create is on its way. */
-	const startReason = $derived(creating ? null : flow.startBlocker)
+	const startReason = $derived(
+		creating
+			? null
+			: (flow.startBlocker ??
+					(startDateMissing || notesDateMissing
+						? "Choose the date the story begins on."
+						: null))
+	)
 
 	function reopen(step: Step) {
 		openStep = step
@@ -1305,6 +1552,9 @@
 	$effect(() => {
 		flow.lorebookRules =
 			chosenKit?.rulesId ?? chosenLorebook?.primaryRuleset ?? null
+		flow.lorebookIsProvided = !!(
+			chosenLorebook as { provided?: unknown } | null
+		)?.provided
 	})
 	const rulesNow = $derived(flow.rulesShown)
 	/** 🚧 Where adopted rules come from, in words: the book's or the kit's — only when it brings its own. */
@@ -1537,14 +1787,38 @@
 						}
 					: {})
 			})
+		} else if (startControlShown && startClock) {
+			const c = startClock
+			Object.assign(payload.session, {
+				lorebookBranchId: startBranchId,
+				storyClockYear: c.year,
+				storyClockMonth: c.month ?? null,
+				storyClockDay: c.day ?? null,
+				storyClockHour: c.hour ?? null,
+				storyClockMinute: c.minute ?? null
+			})
 		}
+		// 🚧 The session's own new notes: the switch's answer, never a date with story time off.
+		const notesAsked = notesTimelineShown && !notesTimelineRequired
+		if (notesTimeOn && notesDateProblem === null) {
+			if (!notesClock) notesToday = todayParts()
+			const day = notesClock ?? notesToday
+			Object.assign(payload.session, {
+				storyClockYear: day.year,
+				storyClockMonth: day.month ?? null,
+				storyClockDay: day.day ?? null,
+				storyClockHour: null,
+				storyClockMinute: null
+			})
+		}
+		const notesChoice = notesAsked ? { notesTimeline } : {}
 		const fromApplet =
 			prefill?.fromApplet && flow.genreId === prefill.genreId
 				? { fromApplet: { pluginId: prefill.fromApplet } }
 				: {}
 		const releaseOk = requestWithInterest(
 			"sessions:create",
-			{ ...payload, ...fromApplet },
+			{ ...payload, ...notesChoice, ...fromApplet },
 			handleCreated
 		)
 		releaseCreateInterest = () => {
@@ -1767,12 +2041,10 @@
 											? 'text-warning-500'
 											: 'text-surface-500 hover:text-warning-500'}"
 										aria-pressed={starred}
-										aria-label={starred
-											? `Unstar ${g.name}`
-											: `Star ${g.name} as your usual start`}
+										aria-label={`Make ${g.name} your usual start`}
 										title={starred
-											? "Your usual start"
-											: "Star as your usual start"}
+											? `${g.name} is your usual start: it is chosen for you each time. Press to unstar.`
+											: `Make ${g.name} your usual start: it is chosen for you next time.`}
 										onclick={() => starGenre(g.genreId)}
 									>
 										<Icons.Star
@@ -1945,8 +2217,8 @@
 											class="text-surface-600-400 text-meta"
 											data-preset-numbers
 										>
-											<!-- Derived from what the preset registers (lane 5b), never typed. -->
-											{#if typeof calls === "number"}
+											<!-- Derived from what the preset registers (lane 5b), never typed; shown to an administrator only. -->
+											{#if isAdmin && typeof calls === "number"}
 												{calls === 0
 													? "No model call per turn"
 													: calls === 1
@@ -1954,12 +2226,12 @@
 														: `${calls} calls per turn`}
 											{/if}
 											{#if p.castFloor && (p.castFloor.characters === 0 || p.castFloor.personas === 0)}
-												{typeof calls === "number"
+												{isAdmin && typeof calls === "number"
 													? " · "
 													: ""}Nobody required
 											{/if}
 											{#if p.isDefault}
-												{typeof calls === "number" ||
+												{(isAdmin && typeof calls === "number") ||
 												p.castFloor
 													? " · "
 													: ""}Default
@@ -2341,6 +2613,148 @@
 				</section>
 			{/if}
 
+			<!-- 🚧 The timeline offer under the chosen lorebook (see `timelineOfferFor`). -->
+			{#snippet timelineOffer(l: LorebookOption)}
+				{@const kind = timelineOfferFor(l)}
+				{#if kind}
+					<div
+						class="text-surface-600-400 mt-1 mb-1 ml-9 text-xs"
+						data-timeline-offer={kind}
+					>
+						<p>
+							This lorebook keeps no timeline. {flow.preset?.name} plays
+							best with one.
+						</p>
+						{#if kind === "copy"}
+							<p>You can switch it on in the copy's Book settings.</p>
+						{:else if kind === "fixed"}
+							<p>Story time won't move in this session.</p>
+						{:else}
+							<button
+								type="button"
+								class="btn btn-sm preset-tonal-surface mt-1"
+								data-timeline-switch
+								disabled={timelineSavingId === l.id}
+								onclick={() => switchTimelineOn(l.id)}
+							>
+								Switch the timeline on
+							</button>
+							{#if timelineError?.id === l.id}
+								<p class="text-error-600-400" role="alert">
+									{timelineError.text}
+								</p>
+							{/if}
+						{/if}
+					</div>
+				{/if}
+			{/snippet}
+
+			<!-- 🚧 Where the story begins, under the chosen dated lorebook (see `startDateBook`). -->
+			{#snippet startDateLine(bookId: number)}
+				{#if startDateBook?.id === bookId && startCause && startCause !== "undated" && !(ownSurfacedChosen && surfacedStart === "branch-off")}
+					<div class="mt-1 mb-1 ml-9" data-start-date>
+						{#if startCause === "asks"}
+							<p
+								class="text-surface-600-400 mb-1 text-xs"
+								data-testid="start-story-date"
+								data-cause="asks"
+							>
+								Today's date doesn't fit this lorebook's calendar, so choose
+								the date the story begins on.
+							</p>
+						{:else}
+							<p class="text-surface-600-400 text-xs" data-testid="start-story-date" data-cause={startCause}>
+								{#if startCause === "today"}
+									The story begins today, {startDateWords}.
+								{:else}
+									The story begins on {startDateWords}, where {startDateBook.name} last was.
+								{/if}
+								{#if !startChangeOpen}
+									<button
+										type="button"
+										class="anchor ml-1"
+										data-start-date-change
+										onclick={() => {
+											touch()
+											startChangeOpen = true
+										}}
+									>
+										Change
+									</button>
+								{/if}
+							</p>
+						{/if}
+						{#if startControlShown}
+							<SessionLorebookReading
+								lorebookId={bookId}
+								bind:branchId={startBranchId}
+								bind:clock={startClock}
+							/>
+						{/if}
+					</div>
+				{/if}
+			{/snippet}
+
+			<!-- 🚧 Story time for the session's own new notes: drawn last in whichever Lorebook card shows. -->
+			{#snippet notesTimelineChoice()}
+				{#if notesTimelineShown}
+					<div class="mt-4 space-y-1" data-notes-timeline>
+						{#if notesTimelineRequired}
+							<p
+								class="text-surface-600-400 text-xs"
+								data-testid="start-notes-timeline-required"
+							>
+								<!-- 🚧 -->{flow.genre?.name ?? "This genre"} always keeps story time, so this session's notes keep a timeline.
+							</p>
+						{:else}
+							<!-- 🚧 label -->
+							<SettingSwitch
+								name="start-notes-timeline"
+								label="Keep a timeline"
+								checked={notesTimeline}
+								onCheckedChange={(e) => (notesTimeline = e.checked)}
+								describedBy="start-notes-timeline-help"
+							/>
+							<FieldHelp id="start-notes-timeline-help" class="mt-1">
+									<!-- 🚧 -->Dates, history and a story clock in this session's own notes; you can change it later in Book settings.
+								</FieldHelp>
+						{/if}
+						{#if notesTimeOn}
+							<!-- An invalid date states no date: the hint and the reason under Start say it. -->
+							{#if notesDateProblem === null}
+							<p class="text-surface-600-400 text-xs" data-testid="start-notes-date">
+								<!-- 🚧 -->{#if notesPicked}The story begins on {notesPickedWords}.{:else}The story begins today, {notesTodayWords}.{/if}
+								{#if !notesChangeOpen}
+									<button
+										type="button"
+										class="anchor ml-1"
+										data-notes-date-change
+										onclick={openNotesChange}
+									>
+										Change
+									</button>
+								{/if}
+							</p>
+							{/if}
+							{#if notesChangeOpen}
+								<div data-notes-date>
+									<!-- 🚧 -->
+									<StoryDateField
+										bind:value={notesValue}
+										bind:problem={notesFieldProblem}
+										calendar={realCalendar}
+										legend="The day the story begins"
+										parts="date"
+										require="day"
+										start={notesToday}
+									/>
+								</div>
+							{/if}
+						{/if}
+					</div>
+				{/if}
+			{/snippet}
+
 			{#snippet surfacedStartChoice(bookId: number)}
 				{#if ownSurfacedChosen?.id === bookId}
 					<div class="mt-1 mb-1 ml-9" data-surfaced-start>
@@ -2397,6 +2811,8 @@
 						{#if surfacedStart === "branch-off"}
 							<SessionLorebookReading
 								lorebookId={bookId}
+								timeline={lorebookList.find((b) => b.id === bookId)
+									?.timelineEnabled !== false}
 								bind:branchId={surfacedBranchId}
 								bind:clock={surfacedClock}
 							/>
@@ -2467,6 +2883,8 @@
 													/>
 												{/if}
 											</button>
+											{@render timelineOffer(l)}
+											{@render startDateLine(l.id)}
 										</li>
 									{/each}
 								</ul>
@@ -2712,7 +3130,9 @@
 								)}
 							</div>
 						{/if}
+						{@render timelineOffer(l)}
 						{@render surfacedStartChoice(l.id)}
+						{@render startDateLine(l.id)}
 					</li>
 				{/snippet}
 
@@ -2810,6 +3230,14 @@
 										{@render bookPickRow(l)}
 									{/each}
 								</ul>
+								{#if g.rows.some((r) => r.id === flow.fields.lorebookId)}
+									<p
+										class="text-surface-600-400 mt-2 text-xs"
+										data-start-kit-note
+									>
+										{KIT_SESSION_NOTE}
+									</p>
+								{/if}
 							</div>
 						{/each}
 					{/if}
@@ -2878,6 +3306,7 @@
 							{/each}
 						</ul>
 					{/if}
+					{@render notesTimelineChoice()}
 				</section>
 
 				{#if advanced && (presetRigourUnplayed || howStrictShown)}
@@ -2978,7 +3407,9 @@
 							/>
 						{/if}
 					</button>
+					{@render timelineOffer(l)}
 					{@render surfacedStartChoice(l.id)}
+					{@render startDateLine(l.id)}
 				</li>
 			{/snippet}
 
@@ -3082,6 +3513,14 @@
 										{@render plainBookRow(l)}
 									{/each}
 								</ul>
+								{#if g.rows.some((r) => r.id === flow.fields.lorebookId)}
+									<p
+										class="text-surface-600-400 mt-2 text-xs"
+										data-start-kit-note
+									>
+										{KIT_SESSION_NOTE}
+									</p>
+								{/if}
 							</div>
 						{/each}
 					{/if}
@@ -3114,6 +3553,7 @@
 							</p>
 						{/if}
 					{/if}
+					{@render notesTimelineChoice()}
 				</section>
 			{/if}
 
@@ -3349,7 +3789,7 @@
 			{/if}
 
 			<!-- ── 5. Scenario ─────────────────────────────────────────────── -->
-			{#if flow.mode !== "branch" && showScenarioCard}
+			{#if flow.mode !== "branch" && showScenarioCard && scenarioOffered}
 				{#if showScenario}
 					<section class="{CARD_CLASS} flex flex-col">
 						<label
@@ -3401,6 +3841,7 @@
 	bind:open={newLorebookOpen}
 	onOpenChange={(e) => (newLorebookOpen = e.open)}
 	onConfirm={createLorebook}
+	asksTimeline
 	onCancel={() => (newLorebookOpen = false)}
 />
 

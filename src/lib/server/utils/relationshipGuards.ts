@@ -128,7 +128,7 @@ const joinsItself = (ends: RelationshipEnds): boolean =>
 
 /** A line as a person reads it: main, or the branch's name. */
 async function lineName(tx: Db, branchId: number | null): Promise<string> {
-	if (branchId == null) return "main"
+	if (branchId == null) return "Main"
 	const [branch] = await tx
 		.select({ name: schema.lorebookBranches.name })
 		.from(schema.lorebookBranches)
@@ -280,7 +280,8 @@ function sharesASentence(
 				)
 			: wordsAre(r.reverseRelationshipType, type)
 	)
-	return or(sameWay, otherWay)!
+	// A knowledge tie (a cast member's standing with an entry) is a kind of its own: never the same link.
+	return and(isNull(r.knowledgeKind), or(sameWay, otherWay))!
 }
 
 /**

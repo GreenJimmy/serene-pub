@@ -3,7 +3,7 @@
  * amendment (Stage B, thin slice): one `entry_amendments` row in the session's
  * own book (`base` set), the lorebook untouched, read only by the session that
  * holds it. Driven through the real outlets (`update-lore-entry@1`,
- * `create-lore-entry@1`'s `match`) in each lore write mode.
+ * `create-lore-entry@1`'s `match`) under Review changes and Off.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import fs from "fs/promises"
@@ -208,9 +208,9 @@ const ownBookOf = async (sessionId: number) => {
 	return ownBookFor(db as unknown as Db, sessionId)
 }
 
-describe("a change to an attached lorebook's entry is held, in every lore write mode", () => {
-	it.each<Mode>(["full", "review", "off"])(
-		"%s: the lorebook is untouched; one held amendment; only this session reads it",
+describe("a change to an attached lorebook's entry is held under Review changes and Off", () => {
+	it.each<Mode>(["review", "off"])(
+		"%s, a lorebook with no date at all (undatable): the lorebook is untouched; one held amendment, undated; only this session reads it",
 		async (mode) => {
 			const w = await world({ mode })
 			const other = await sessionOn(w.user.id, w.book.id)
@@ -321,7 +321,7 @@ describe("a change to an attached lorebook's entry is held, in every lore write 
 	)
 
 	it("is dated when the session reads at a moment, undated otherwise", async () => {
-		const w = await world({ clock: { year: 3, month: 2, day: 5 } })
+		const w = await world({ mode: "review", clock: { year: 3, month: 2, day: 5 } })
 		await messageIn(w.session.id)
 		const vault = await place(w.book.id, "The Vault")
 		await (
@@ -332,8 +332,52 @@ describe("a change to an attached lorebook's entry is held, in every lore write 
 		expect((await readBy(w.session.id, vault.id)).category).toBe("Vaults")
 	})
 
+	it("no clock but dated history (dated by history): the held amendment carries the newest history day", async () => {
+		const w = await world({ mode: "review" })
+		for (const fields of [
+			{ year: 3, month: 2, day: 9 },
+			{ year: 7, month: 4, day: 1 }
+		])
+			await db.insert(schema.lorebookEntries).values({
+				lorebookId: w.book.id,
+				typeId: HISTORY_TYPE_ID,
+				typeVersion: 1,
+				position: ++n,
+				title: null,
+				content: "…",
+				fields
+			})
+		const message = await messageIn(w.session.id)
+		const vault = await place(w.book.id, "The Vault")
+		await (
+			await hostFor(w.session.id, w.user.id, `run-${w.suffix}`)
+		).commit!({ entry: vault.id, fields: { category: "Vaults" } }, UPDATE)
+		const [held] = await heldRows((await ownBookOf(w.session.id)).id)
+		expect(held).toMatchObject({ year: 7, month: 4, day: 1 })
+		expect((await readBy(w.session.id, vault.id)).category).toBe("Vaults")
+		const { retractStateAnchoredTo } = await import("$lib/server/state/write")
+		const undone = await db.transaction(async (tx) =>
+			retractStateAnchoredTo(tx as unknown as Db, message.id, "leaves", {
+				leavingWith: [message.id]
+			})
+		)
+		expect(undone.changed).toBe(true)
+		expect(await heldRows((await ownBookOf(w.session.id)).id)).toEqual([])
+	})
+
+	it("undatable (a timeline, no date at all): the held amendment is undated", async () => {
+		const w = await world({ mode: "review" })
+		await messageIn(w.session.id)
+		const vault = await place(w.book.id, "The Vault")
+		await (
+			await hostFor(w.session.id, w.user.id, `run-${w.suffix}`)
+		).commit!({ entry: vault.id, fields: { category: "Vaults" } }, UPDATE)
+		const [held] = await heldRows((await ownBookOf(w.session.id)).id)
+		expect(held).toMatchObject({ year: null, month: null, day: null })
+	})
+
 	it("two changes to one field in two turns: the second's base is the first's value", async () => {
-		const w = await world()
+		const w = await world({ mode: "review" })
 		const vault = await place(w.book.id, "The Vault")
 		const m1 = await messageIn(w.session.id)
 		await (
@@ -352,7 +396,7 @@ describe("a change to an attached lorebook's entry is held, in every lore write 
 	})
 
 	it("a change that changes nothing writes nothing", async () => {
-		const w = await world()
+		const w = await world({ mode: "review" })
 		const vault = await place(w.book.id, "The Vault")
 		await messageIn(w.session.id)
 		const host = await hostFor(w.session.id, w.user.id, "run-same")
@@ -426,7 +470,7 @@ describe("a change to an attached lorebook's entry is held, in every lore write 
 		const w = await world()
 		await db
 			.update(schema.sessions)
-			.set({ lineOnFirstWrite: true })
+			.set({ lineOnFirstWrite: true, storyClockYear: 9 })
 			.where(eq(schema.sessions.id, w.session.id))
 		const vault = await place(w.book.id, "The Vault")
 		await messageIn(w.session.id)
@@ -471,7 +515,7 @@ describe("a change to an attached lorebook's entry is held, in every lore write 
 	})
 
 	it("refuses a change that would move a history entry's date, with the sentence, and writes nothing", async () => {
-		const w = await world()
+		const w = await world({ mode: "review" })
 		await messageIn(w.session.id)
 		const [day] = await db
 			.insert(schema.lorebookEntries)
@@ -530,7 +574,7 @@ describe("a change to an attached lorebook's entry is held, in every lore write 
 describe("the names vocabulary", () => {
 	it("a held name is the holder's alone", async () => {
 		const { loadVocabulary } = await import("$lib/server/annotations")
-		const w = await world()
+		const w = await world({ mode: "review" })
 		const other = await sessionOn(w.user.id, w.book.id)
 		const vault = await place(w.book.id, "The Vault")
 		await messageIn(w.session.id)

@@ -352,14 +352,31 @@ describe("the routine under Full saves by itself", () => {
 		expect(row.nameIsDefault).toBe(false)
 
 		expect(await loreSourcesOf(w.session.id)).toEqual([])
-		expect(await settledLineOf(asDb(), w.session.id)).toBeNull()
-		expect((await sessionRow(w.session.id)).settledMessageId).toBeNull()
+		// A routine's save settles nothing of its own scene: the story settles one scene behind, through the
+		// message before this scene began, so Back can still walk into it.
+		const before = (row.openedAtMessageId as number) - 1
+		expect(await settledLineOf(asDb(), w.session.id)).toBe(before)
+		expect((await sessionRow(w.session.id)).settledMessageId).toBe(before)
 		expect(applied()).toEqual([])
 		// No review window opens: the card ends as used, and nothing says `complete`.
 		expect(sent.filter(([e]) => e === "scenes:process:complete")).toEqual(
 			[]
 		)
 		expect(await cardOf(w)).toBeUndefined()
+	})
+
+	it("still runs for a session with a guest in it: a guest has no access to the notes (G2), the routine writes as the session's owner", async () => {
+		const w = await world()
+		const { createTestUser } = await import("$lib/server/utils/testDb")
+		const guest = await createTestUser(testDb, `routine-guest-${w.session.id}`)
+		await testDb
+			.insert(schema.sessionGuests)
+			.values({ sessionId: w.session.id, userId: guest.id, isPlayer: true })
+		await routineRun(w, "full")
+		const row = await sceneRow(w.sceneId)
+		expect(row.summary).toBe("They talked by the gate until dark.")
+		expect(row.summaryStatus).toBe("done")
+		expect(row.summaryOrigin).toBe("routine")
 	})
 
 	it("keeps a name a person gave", async () => {

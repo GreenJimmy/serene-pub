@@ -291,6 +291,8 @@ export interface EntryColumns {
 	 * list without being destroyed. Writable, like `enabled`.
 	 */
 	archived: boolean
+	/** 🚧 The entry lock: sessions and their routines leave the row as it is. Never dated, never a content change; written by `entries:setMarks`. */
+	entryLock?: boolean
 	/**
 	 * Who wrote this row — `human`, `summarizer`, `graph-builder`.
 	 *
@@ -344,6 +346,8 @@ export interface KeptImprint {
 	after?: unknown
 	/** When the reply wrote it (ISO). */
 	at: string
+	/** The version's date in words through the lorebook's calendar, on a record whose subject is an entry version. */
+	versionDate?: string
 }
 
 /**

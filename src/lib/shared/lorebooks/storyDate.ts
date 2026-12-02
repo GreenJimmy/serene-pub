@@ -24,8 +24,10 @@ import {
 	formatStoryTime,
 	nextStoryTime,
 	parseStoryCalendar,
+	storyDayIndex,
 	storyTimeProblem,
 	type StoryCalendar,
+	type StoryDateValue,
 	type StoryTimeUnit
 } from "@serene-pub/sdk"
 
@@ -155,15 +157,30 @@ export function formatDateValue(
  * within a float's precision.
  */
 export function dateFromValue(value: number): StoryDate {
-	const year = Math.floor(value / 10000)
-	const rest = value - year * 10000
+	let year = Math.floor(value / 10000)
+	let rest = value - year * 10000
+	// A float's noise can leave the remainder a hair outside [0, 10000): that
+	// is the neighbouring year's edge, not a month beyond any a year holds.
+	if (rest >= 10000) {
+		year += 1
+		rest -= 10000
+	} else if (rest < 0) rest = 0
 	// The month is the last slot at or below `rest`; the estimate is exact
-	// under 99 and at most a step off past it.
+	// under 99 and at most a step off past it. Just below a year's end the
+	// estimate is a huge month (`1 / (100 − rest / 100)`), so the correction is
+	// a step or two, never a walk.
+	const units = rest / 100
 	let month =
-		rest < 9900 ? Math.floor(rest / 100) : Math.floor(98 + 1 / (100 - rest / 100))
-	while (month > 0 && slot(month) * 100 > rest) month--
-	while (slot(month + 1) * 100 <= rest) month++
-	const day = unslot((rest - slot(month) * 100) / width(month))
+		rest < 9900
+			? Math.floor(units)
+			: units < 100
+				? Math.floor(98 + 1 / (100 - units))
+				: 98
+	for (let i = 0; i < 2 && month > 0 && slot(month) * 100 > rest; i++) month--
+	for (let i = 0; i < 2 && slot(month + 1) * 100 <= rest; i++) month++
+	const span = width(month)
+	// A month so squeezed that it owns no representable width has no days to tell apart.
+	const day = span > 0 ? unslot((rest - slot(month) * 100) / span) : 0
 	return { year, month: month || null, day: day || null }
 }
 
@@ -262,4 +279,48 @@ export function datesThatDoNotLand<T extends DatedRow>(
 		if (problem) out.push({ ...row, problem })
 	}
 	return out
+}
+
+/**
+ * A clock reading as the value a pipeline template receives: each part a
+ * `{ number, name? }`, an absent part `null`. Names exist only under a declared
+ * calendar and only when the date lands in it: the year as the calendar spells
+ * it (label and era), the month's name, the weekday for a full date. A
+ * free-form book carries numbers alone. Under a declared calendar a date it
+ * cannot place carries the year's fallback spelling only (`Year 412`, the
+ * truncated year) and no month or day name: that is the cue `storyDateText`
+ * prints as the free-form text `formatStoryTime` gives such a date.
+ */
+export function storyDateValueOf(
+	time: StoryClock,
+	calendar: StoryCalendar | null
+): StoryDateValue {
+	const named = !!calendar && storyTimeProblem(time, calendar) === null
+	const month = time.month ?? null
+	const day = month != null ? (time.day ?? null) : null
+	const value: StoryDateValue = {
+		year: { number: time.year },
+		month: month != null ? { number: month } : null,
+		day: day != null ? { number: day } : null,
+		time:
+			time.hour != null
+				? { hour: time.hour, minute: time.minute ?? 0 }
+				: null
+	}
+	if (calendar && !named) {
+		value.year.name = `Year ${Math.trunc(time.year)}`
+		return value
+	}
+	if (!named || !calendar) return value
+	value.year.name = formatStoryTime({ year: time.year }, calendar)
+	if (month != null && value.month) value.month.name = calendar.months[month - 1].name
+	if (day != null && value.day) {
+		const week = calendar.weekdays ?? []
+		const index = storyDayIndex(time, calendar)
+		if (week.length && index !== null) {
+			const at = (index + (calendar.firstWeekday ?? 0)) % week.length
+			value.day.name = week[(at + week.length) % week.length]
+		}
+	}
+	return value
 }

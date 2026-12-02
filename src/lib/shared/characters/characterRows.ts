@@ -14,9 +14,19 @@ import type { MediaFrame } from "$lib/shared/media/frame"
 
 /** 🚧 Where a character lives, as the asker may see it: the row's reach line. */
 export interface CharacterRowReach {
-	/** Lorebooks the asker may read that hold a cast member of this character; 0 reads "Not in a lorebook yet". */
+	/**
+	 * Lorebooks the asker may read that hold a cast member of this character. On a card row
+	 * 🚧 a session's notes never count here (owner 2026-11-13; they count in `notesCount`); a
+	 * cast member's row counts its own book, notes included. 0 with no notes reads "Not in a lorebook yet".
+	 */
 	lorebookCount: number
-	/** The one lorebook when `lorebookCount` is 1, else null; `sessionId` is set when that book is a session's own notes. */
+	/** 🚧 On a card row, how many sessions' notes hold a member of it; 0 (or absent) on a member's row. */
+	notesCount?: number
+	/**
+	 * The one book named by the line, else null: the one lorebook when `lorebookCount` is 1, or on a card
+	 * row the one session's notes when `lorebookCount` is 0 and `notesCount` is 1. `sessionId` is set
+	 * when that book is a session's own notes.
+	 */
 	lorebook: {
 		id: number
 		name: string
@@ -66,6 +76,13 @@ export interface CharacterRow {
 	readableMember: { castMemberId: number; lorebookId: number } | null
 	/** The card's tags; [] on a cast member's row. */
 	tags: { name: string; colorPreset: string | null }[]
+	/**
+	 * The same mark as `characters:get`'s `readOnly`: present exactly on a provided card's row — a card row
+	 * whose card is provided, or a cast member's row whose lorebook is a live provided lorebook (the two
+	 * targets of `providedCardProblem`). `reason` is that sentence. Absent on every other row. (A provided
+	 * card is a hidden carrier and never a card row, so today only the member row carries it.)
+	 */
+	readOnly?: { reason: string }
 }
 
 /** 🚧 What narrows a `characters:page` read. Absent keys narrow nothing. */

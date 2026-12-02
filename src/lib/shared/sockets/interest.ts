@@ -84,6 +84,9 @@ export const SCOPED_EVENTS: ReadonlyMap<string, InterestScopeExtractor> =
 		// a full `sessionMessages` row for.
 		["sessionMessage", (payload) => payload?.sessionMessage?.sessionId],
 
+		// `{ sessionId, id, content, reasoning }` — a mid-stream frame of one row.
+		["sessionMessageDelta", (payload) => payload?.sessionId],
+
 		// `{ sessionId }` and nothing else — the signal to re-read state.
 		["state:changed", (payload) => payload?.sessionId],
 
@@ -118,6 +121,8 @@ export const SCOPED_EVENTS: ReadonlyMap<string, InterestScopeExtractor> =
 		// `{ sessionId, personaId, personaName }`.
 		// 🚧 pr-6 (B §B-2): `{ sessionId, genre }` — the one-genre read.
 		["sessions:genreOf", (payload) => payload?.sessionId],
+		// The played-dates read's reply: `{ sessionId, dates, total, undated, error? }`.
+		["sessions:playedDates", (payload) => payload?.sessionId],
 
 		["sessions:userTyping", (payload) => payload?.sessionId],
 
@@ -141,6 +146,10 @@ export const SCOPED_EVENTS: ReadonlyMap<string, InterestScopeExtractor> =
 		// `sessions:attendance#<id>` is what "has it open" means to the push
 		// (`server/sessions/attendance.ts`).
 		["sessions:attendance", (payload) => payload?.sessionId],
+		// 🚧 `{ sessionId, visible, acted }` — client → server only: a tab's
+		// report on whether its person is playing the session (RGN11). The
+		// server reads the session off it here (`server/sessions/attendance.ts`).
+		["sessions:playing", (payload) => payload?.sessionId],
 
 		// `{ sessionId, annex }` — the viewer's own annex view (R57).
 		["sessions:annex", (payload) => payload?.sessionId],
@@ -152,8 +161,12 @@ export const SCOPED_EVENTS: ReadonlyMap<string, InterestScopeExtractor> =
 		["sessions:backdropChanged", (payload) => payload?.sessionId],
 
 		// `{ sessionId, groups, legacy }` — the session data panel's read
-		// (owner and administrators only). Only the panel declares it, scoped.
+		// (the session's owner only, G6). Only the panel declares it, scoped.
 		["sessions:annexInspect", (payload) => payload?.sessionId],
+
+		// 🚧 `{ sessionId, members }` — the session's cast to take (G3, G4):
+		// any member of the session. Only Edit session declares it, scoped.
+		["sessions:castToTake", (payload) => payload?.sessionId],
 
 		// `{ sessionId, event, payload, at }` — a package's event recorded in
 		// the session (R56). Only the session page declares it, scoped.
@@ -265,6 +278,8 @@ export const SCOPED_EVENTS: ReadonlyMap<string, InterestScopeExtractor> =
 		["lorebooks:setClock", (payload) => payload?.lorebookId],
 		// The book's lines alone (plan B6): `lorebookId` top-level.
 		["lorebooks:lines", (payload) => payload?.lorebookId],
+		// The lines' dated points and the asker's sessions on them: `lorebookId` top-level.
+		["lorebooks:lineSpans", (payload) => payload?.lorebookId],
 		// Amendments (2026-09-23). Every verb — create, update, delete, fork,
 		// rename/delete a branch, place, unplace — answers with the SAME
 		// whole-book `amendments:list` (see `server/sockets/amendments.ts`),
@@ -272,6 +287,7 @@ export const SCOPED_EVENTS: ReadonlyMap<string, InterestScopeExtractor> =
 		// eight verbs sat here and in `GATED_EVENTS` until 2026-09-28: names
 		// nothing emits.)
 		["amendments:list", (payload) => payload?.lorebookId],
+		["amendments:moveDownTheTree", (payload) => payload?.lorebookId],
 		// 🚧 Update ‹member› to card ‹label› (lane cv-member2): `lorebookId` top-level.
 		[
 			"lorebooks:updateMemberToCardVersion",
@@ -287,6 +303,20 @@ export const SCOPED_EVENTS: ReadonlyMap<string, InterestScopeExtractor> =
 		["entries:delete", (payload) => payload?.lorebookId],
 		["entries:create", (payload) => payload?.entry?.lorebookId],
 		["entries:update", (payload) => payload?.entry?.lorebookId],
+		// 🚧 Whether a run in progress may update an entry: `lorebookId` top-level.
+		["entries:earmark", (payload) => payload?.lorebookId],
+		// 🚧 The Edit history's four replies: `lorebookId` top-level.
+		["entries:redlines", (payload) => payload?.lorebookId],
+		["entries:restoreRedline", (payload) => payload?.lorebookId],
+		["entries:clearRedlines", (payload) => payload?.lorebookId],
+		["entries:redlineCount", (payload) => payload?.lorebookId],
+		// 🚧 A card version's or a cast version's Edit history: `characterVersionId` top-level.
+		["characterVersions:redlines", (payload) => payload?.characterVersionId],
+		["characterVersions:restoreRedline", (payload) => payload?.characterVersionId],
+		["characterVersions:clearRedlines", (payload) => payload?.characterVersionId],
+		// 🚧 A scene's Edit history: `lorebookId` top-level.
+		["scenes:redlines", (p) => p?.lorebookId],
+		["scenes:restoreRedline", (p) => p?.lorebookId],
 		["entries:iterateNext", (payload) => payload?.entry?.lorebookId],
 		// `{ success, lorebookId, typeId }` — the reorder reply (E-6). The
 		// entry channel declares its book's scope and filters on the type.
@@ -297,6 +327,11 @@ export const SCOPED_EVENTS: ReadonlyMap<string, InterestScopeExtractor> =
 		// top-level; the refusals carry it too, and stay ungated.
 		["lorebookState:get", (payload) => payload?.lorebookId],
 		["lorebookState:set", (payload) => payload?.lorebookId],
+		// 🚧 Who knows which entry (`entryKnowledge:*`): `lorebookId`
+		// top-level on every reply; the refusals carry it too, and stay ungated.
+		["entryKnowledge:list", (payload) => payload?.lorebookId],
+		["entryKnowledge:setCommonKnowledge", (payload) => payload?.lorebookId],
+		["entryKnowledge:setTie", (payload) => payload?.lorebookId],
 		// 🚧 A card's own stats (card dowry §B.4): the character form's Stats
 		// tab. The three replies are the card's whole read and the push is
 		// `{ characterId }` — `characterId` top-level on every one; the
@@ -653,6 +688,9 @@ export const GATED_EVENTS: ReadonlySet<string> = new Set<string>([
 	// sessionForms/SessionAnnexPanel.svelte, SCOPED. Its `:error` twin is
 	// never gated.
 	"sessions:annexInspect",
+	// 🚧 The session's cast to take (G3, G4) — consumer: client/components/
+	// sessionForms/EditSessionForm.svelte, SCOPED.
+	"sessions:castToTake",
 	// Who of the session's people has it open (W10) — consumer: the session
 	// page, SCOPED, which hands it to its widgets as `attendance.v1`. Its
 	// key is also the push's own signal of who is here.
@@ -724,6 +762,8 @@ export const GATED_EVENTS: ReadonlySet<string> = new Set<string>([
 	// 🚧 Read to here on a channel lane (2026-10-17) — consumer: the session page, which adopts the channels view.
 	"sessions:laneRead",
 	"sessions:messagesPage",
+	// The played dates (order the session played its story dates in) — consumer: lorebooks/navigator/LinePickerDialog.svelte.
+	"sessions:playedDates",
 	"sessions:panelLayout:get",
 	"sessions:panelLayout:set",
 	// The copy model's one replace verb (Start from · Start again from ·
@@ -949,12 +989,27 @@ export const GATED_EVENTS: ReadonlySet<string> = new Set<string>([
 	// (`entries:testRetrieval` was retired 2026-09-28; previewRetrieval
 	// serves that surface.)
 	"amendments:list",
+	"amendments:moveDownTheTree",
 	"bindingCheck:result",
 	"bindingSuggestions:list",
 	"entries:copyFromLibrary",
 	"entries:counts",
 	"entries:create",
 	"entries:delete",
+	// 🚧 Consumer: client/lorebooks/EntryWorkspace.svelte and CastWorkspace.svelte (through `awaitReply`).
+	"entries:earmark",
+	// 🚧 Consumer: client/lorebooks/ (the entry's Edit history panel, through `awaitReply`).
+	"entries:redlines",
+	"entries:restoreRedline",
+	"entries:clearRedlines",
+	"entries:redlineCount",
+	// 🚧 Consumer: client/ (the version's Edit history panel, through `awaitReply`).
+	"characterVersions:redlines",
+	"characterVersions:restoreRedline",
+	"characterVersions:clearRedlines",
+	// 🚧 Consumer: client/lorebooks/ (the scene's Edit history, through `awaitReply`).
+	"scenes:redlines",
+	"scenes:restoreRedline",
 	"entries:iterateNext",
 	"entries:list",
 	"entries:recentDecisions",
@@ -978,6 +1033,7 @@ export const GATED_EVENTS: ReadonlySet<string> = new Set<string>([
 	"lorebooks:importResolve",
 	"lorebooks:library",
 	"lorebooks:lines",
+	"lorebooks:lineSpans",
 	"lorebooks:list",
 	"lorebooks:listMemberFaces",
 	// 🚧 pr-6 (B §B-3, R-f): the asker's own books — consumer: the Lorebooks
@@ -1182,6 +1238,7 @@ export const GATED_EVENTS: ReadonlySet<string> = new Set<string>([
 	"setup:get",
 	"setup:markComplete",
 	"systemSettings:get",
+	"systemSettings:getOwnerSlug",
 	"systemSettings:updateAccountsEnabled",
 	"systemSettings:updateAutoTranslate",
 	"systemSettings:updateBackupSettings",
@@ -1190,9 +1247,11 @@ export const GATED_EVENTS: ReadonlySet<string> = new Set<string>([
 	"systemSettings:updateKoboldCppManagerEnabled",
 	"systemSettings:updateLoreWriteModeDefault",
 	"systemSettings:updateMessagingEnabled",
+	"systemSettings:updateOwnerSlug",
 	"systemSettings:updateOllamaManagerEnabled",
 	"systemSettings:updateRequireTwoFactor",
 	"systemSettings:updateScriptsEnabled",
+	"systemSettings:updateStepTimeLimitsOff",
 	"totp:adminClear",
 	"totp:disable",
 	"totp:enroll:begin",
@@ -1240,6 +1299,13 @@ export const GATED_EVENTS: ReadonlySet<string> = new Set<string>([
 	// this one's chunks. No family prefix and no `:error` sibling in here:
 	// `sessionMessage:error` stays ungated like every other error event.
 	//
+	// sessionMessageDelta — a mid-stream frame of one row, `{ sessionId, id,
+	// content, reasoning }`; the settled row still arrives as `sessionMessage`.
+	// One consumer: the session page's inbox (client/components/sessionPage/
+	// sessionPageInbox.svelte.ts, handler in sessionPageData.svelte.ts). Gated
+	// AND scoped: a gated event no client subscribes to receives nothing at all,
+	// and ungated it would go to every socket of every session user.
+	//
 	// It is also the one gated event whose cost is a broadcast rather than a
 	// reply: `broadcastToSessionUsers` reads the owner and the guest roster —
 	// two queries — for every chunk, so the gate is applied BEFORE them.
@@ -1250,6 +1316,7 @@ export const GATED_EVENTS: ReadonlySet<string> = new Set<string>([
 	// model page), on the registry from its first line.
 	"models:hubCard",
 	"sessionMessage",
+	"sessionMessageDelta",
 
 	// Slice 8 (2026-09-15): the connections group, deferred until the
 	// model-column work settled. Every consumer below is on the registry.
@@ -1259,7 +1326,8 @@ export const GATED_EVENTS: ReadonlySet<string> = new Set<string>([
 	// client/connectionForms/*.svelte, client/stores/connectionWireMode.svelte.ts,
 	// sidebars/ConnectionsSidebar, sessionForms/EditSessionForm,
 	// connections/ManagedModelsTab,
-	// routes/+page.svelte, routes/admin/connections, routes/document-view/connections/**.
+	// routes/+page.svelte, routes/admin/connections, routes/document-view/connections/**,
+	// client/contexts/connections.svelte.ts (the LLM lane widths).
 	// `connections:get` is scoped (above); the rest are bare.
 	"connections:addHubModel",
 	"connections:attachScript",
@@ -1275,6 +1343,7 @@ export const GATED_EVENTS: ReadonlySet<string> = new Set<string>([
 	"connections:get",
 	"connections:importModels",
 	"connections:list",
+	"connections:llmLanes",
 	"connections:modelDownloadProgress",
 	"connections:models",
 	"connections:refreshModels",
@@ -1282,6 +1351,7 @@ export const GATED_EVENTS: ReadonlySet<string> = new Set<string>([
 	"connections:scripts",
 	"connections:setCapability",
 	"connections:setDefault",
+	"connections:setLlmLaneWidth",
 	"connections:syncModels",
 	"connections:test",
 	"connections:update",
@@ -1306,6 +1376,9 @@ export const GATED_EVENTS: ReadonlySet<string> = new Set<string>([
 	// cast members). Restricted prefix; both handlers admin-only.
 	"admin:castLiftNotes",
 	"admin:castLiftFollowGreetings",
+	// 🚧 Admin → Data (the edit history's size and clear). Restricted prefix; both handlers admin-only.
+	"admin:redlineSummary",
+	"admin:clearRedlines",
 	// `audiocpp:` — 🚧 audio.cpp, run by Serene Pub; every handler admin-only.
 	// The three pushes (`binaryDownloadProgress`, `packageDownloadProgress`,
 	// `subprocessStatus`) leave through per-user closures that call the gated
@@ -1488,6 +1561,15 @@ export const GATED_EVENTS: ReadonlySet<string> = new Set<string>([
 	// The book's sessions hear a write as `state:changed`.
 	"lorebookState:get",
 	"lorebookState:set",
+
+	// `entryKnowledge:` — who knows which entry: the not-common-knowledge mark
+	// and the hand knowledge ties (programme 1.4, 2026-11-16), born gated and
+	// SCOPED by `lorebookId`. The lorebook row's owner only. Consumer:
+	// client/lorebooks/knowledge/bookKnowledge.svelte.ts (one store per open
+	// entry workspace), on the registry.
+	"entryKnowledge:list",
+	"entryKnowledge:setCommonKnowledge",
+	"entryKnowledge:setTie",
 
 	// `cardState:` — a character card's own stats (card dowry §B.4,
 	// 2026-10-11), born gated. `get`/`set`/`setSheets`/`changed` are SCOPED by

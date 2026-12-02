@@ -3,6 +3,7 @@
 	import RulesFitLine from "$lib/client/lorebooks/RulesFitLine.svelte"
 	import { isFreeformBook } from "$lib/client/lorebooks/rulesFitWords"
 	import {
+		isPrimerRow,
 		isProvidedBook,
 		isReadOnlyBook,
 		isStarterKit,
@@ -42,7 +43,10 @@
 		/** 🚧 (m2e-F-C) A primer row's one verb: clone it into a starter lorebook of the reader's own. */
 		onClone?: (lorebookId: number) => void
 		/** 🚧 pr-6 (R-f): set on a session-notes row — "Kept on top of ‹book›" in place of the description. */
-		sessionNotesOf?: { attached: { id: number; name: string } | null } | null
+		sessionNotesOf?: {
+			attached: { id: number; name: string } | null
+			sessionName?: string | null
+		} | null
 		/** 🚧 pr-6 (R-p): the Share verbs, right after View. */
 		shareItems?: RowMenuEntries
 	}
@@ -67,28 +71,59 @@
 	let isKit = $derived(isStarterKit(lorebook))
 	/** 🚧 (M2e) A provided book is disabled by an admin, never deleted: no Delete. */
 	/** 🚧 (m2e-F-C) The server's primer-row mark: read-only, clone only. */
-	let readOnlyRow = $derived(isReadOnlyBook(lorebook))
+	let readOnlyRow = $derived(isPrimerRow(lorebook))
+	/** A read-only provided lorebook of another kind: read and Duplicate, like a share. */
+	let readerRow = $derived(isReadOnlyBook(lorebook) && !isKit)
 	let canDelete = $derived(!!onDelete && !isProvidedBook(lorebook))
 
 	let counts = $derived<Record<string, number>>(
 		entryCounts ?? lorebook?.entryCounts ?? {}
 	)
 
-	/** One chip per kind the book holds, in the pool's order. */
+	/** One count per kind the book holds, in the pool's order. */
+	const KINDS = [
+		{
+			typeId: WORLD_LORE_TYPE_ID,
+			one: "world lore entry",
+			many: "world lore entries",
+			icon: Icons.Globe
+		},
+		{
+			typeId: CHARACTER_LORE_TYPE_ID,
+			one: "character lore entry",
+			many: "character lore entries",
+			icon: Icons.User
+		},
+		{
+			typeId: HISTORY_TYPE_ID,
+			one: "history entry",
+			many: "history entries",
+			icon: Icons.Clock
+		},
+		{
+			typeId: LOCATION_TYPE_ID,
+			one: "place",
+			many: "places",
+			icon: Icons.MapPin
+		},
+		{
+			typeId: ITEM_TYPE_ID,
+			one: "item",
+			many: "items",
+			icon: Icons.Package
+		}
+	]
+
+	/** A count in words: `1 place`, `7 places`. */
+	function phrase(n: number, one: string, many: string) {
+		return `${n} ${n === 1 ? one : many}`
+	}
+
 	let kindChips = $derived(
-		[
-			{ typeId: WORLD_LORE_TYPE_ID, title: "World lore", icon: Icons.Globe },
-			{
-				typeId: CHARACTER_LORE_TYPE_ID,
-				title: "Character lore",
-				icon: Icons.User
-			},
-			{ typeId: HISTORY_TYPE_ID, title: "History", icon: Icons.Clock },
-			{ typeId: LOCATION_TYPE_ID, title: "Places", icon: Icons.MapPin },
-			{ typeId: ITEM_TYPE_ID, title: "Items", icon: Icons.Package }
-		]
-			.map((chip) => ({ ...chip, count: counts[chip.typeId] ?? 0 }))
-			.filter((chip) => chip.count > 0)
+		KINDS.map((kind) => ({
+			...kind,
+			count: counts[kind.typeId] ?? 0
+		})).filter((kind) => kind.count > 0)
 	)
 
 	function handleClick() {
@@ -98,6 +133,7 @@
 
 <SidebarListItem
 	itemType="Lorebook"
+	itemName={lorebook.name}
 	id={lorebook.id}
 	onclick={handleClick}
 	{contentTitle}
@@ -119,28 +155,36 @@
 				<div class="relative min-w-0 flex-1">
 					<div class="flex min-w-0 items-center gap-1.5">
 						<span class="truncate text-left font-semibold">
-							{lorebook.name}
+							{sessionNotesOf
+								? sessionNotesOf.sessionName?.trim() ||
+									"Untitled session"
+								: lorebook.name}
 						</span>
 						{#if isKit}
 							<!-- 🚧 A starter lorebook (PLAN-lorebook-kinds §B): a
 							     template people start from, never read. -->
 							<span
-								class="badge preset-tonal-surface shrink-0 px-1.5 py-0 text-meta"
+								class="badge preset-tonal-surface text-meta shrink-0 px-1.5 py-0"
 								data-starter-kit-badge
 							>
 								Starter lorebook
 							</span>
 						{/if}
 					</div>
-					{#if lorebook.isSharedWithMe}
+					{#if lorebook.isSharedWithMe || readerRow}
 						<!-- Shared with the reader (PLAN-private-messages §6.7):
 						     whose it is, in place of the owner's blurb. -->
-						<div class="text-surface-600-400 truncate text-left text-xs">
-							{providedRowLine(lorebook) ?? sharedFromLine(lorebook)}
+						<div
+							class="text-surface-600-400 truncate text-left text-xs"
+						>
+							{providedRowLine(lorebook) ??
+								sharedFromLine(lorebook)}
 						</div>
 					{:else if sessionNotesOf}
 						{#if sessionNotesOf.attached}
-							<div class="text-surface-600-400 truncate text-left text-xs">
+							<div
+								class="text-surface-600-400 truncate text-left text-xs"
+							>
 								Kept on top of {sessionNotesOf.attached.name}
 							</div>
 						{/if}
@@ -156,6 +200,7 @@
 					<RulesFitLine
 						fits={lorebook.rulesetFitByGenre}
 						freeform={isFreeformBook(lorebook.primaryRuleset)}
+						class="text-left"
 					/>
 				</div>
 			</div>
@@ -164,15 +209,31 @@
 	{#snippet extraContent()}
 		<div class="flex gap-2 text-xs">
 			{#if bindingsCount > 0}
-				<div class="flex items-center gap-1" title="Cast members">
+				{@const words = phrase(
+					bindingsCount,
+					"cast member",
+					"cast members"
+				)}
+				<div
+					class="flex items-center gap-1"
+					title={words}
+					data-lorebook-count="cast"
+				>
 					<Icons.Users size={12} aria-hidden="true" />
-					{bindingsCount}
+					<span aria-hidden="true">{bindingsCount}</span>
+					<span class="sr-only">{words}</span>
 				</div>
 			{/if}
-			{#each kindChips as chip (chip.typeId)}
-				<div class="flex items-center gap-1" title={chip.title}>
-					<chip.icon size={12} aria-hidden="true" />
-					{chip.count}
+			{#each kindChips as kind (kind.typeId)}
+				{@const words = phrase(kind.count, kind.one, kind.many)}
+				<div
+					class="flex items-center gap-1"
+					title={words}
+					data-lorebook-count={kind.typeId}
+				>
+					<kind.icon size={12} aria-hidden="true" />
+					<span aria-hidden="true">{kind.count}</span>
+					<span class="sr-only">{words}</span>
 				</div>
 			{/each}
 		</div>
@@ -191,12 +252,13 @@
 					},
 					...(shareItems ?? []),
 					onOpenSettings &&
-						!readOnlyRow && {
-						label: "Book settings",
-						icon: Icons.SlidersHorizontal,
-						title: "Name, cover, rules, calendar and clock",
-						onSelect: () => onOpenSettings?.(lorebook.id!)
-					},
+						!readOnlyRow &&
+						!readerRow && {
+							label: "Book settings",
+							icon: Icons.SlidersHorizontal,
+							title: "Name, cover, rules, calendar and clock",
+							onSelect: () => onOpenSettings?.(lorebook.id!)
+						},
 					readOnlyRow &&
 						onClone && {
 							label: "Clone",
@@ -206,23 +268,24 @@
 						},
 					onDuplicate &&
 						!readOnlyRow && {
-						label: "Duplicate",
-						icon: Icons.Copy,
-						title: isKit
-							? "Copy this starter lorebook as another one"
-							: "Copy this book, entries, cast and all",
-						onSelect: () => onDuplicate?.(lorebook.id!, lorebook.name)
-					},
+							label: "Duplicate",
+							icon: Icons.Copy,
+							title: isKit
+								? "Copy this starter lorebook as another one"
+								: "Copy this book, entries, cast and all",
+							onSelect: () =>
+								onDuplicate?.(lorebook.id!, lorebook.name)
+						},
 					// Paused (owner ruling 2026-09-28): shown, disabled, with
 					// the reason on the row.
 					!lorebook.isSharedWithMe &&
 						!sessionNotesOf && {
-						label: "Export (paused)",
-						icon: Icons.Download,
-						disabled: true,
-						title: LOREBOOK_EXPORT_PAUSED,
-						onSelect: () => {}
-					},
+							label: "Export (paused)",
+							icon: Icons.Download,
+							disabled: true,
+							title: LOREBOOK_EXPORT_PAUSED,
+							onSelect: () => {}
+						},
 					canDelete && { separator: true },
 					canDelete && {
 						label: "Delete",

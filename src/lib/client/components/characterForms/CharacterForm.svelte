@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { withoutShared } from "$lib/shared/utils/sharedRows"
 	import { avatarSrc } from "$lib/client/utils/media"
+	import EditHistory from "$lib/client/lorebooks/editHistory/EditHistory.svelte"
+	import { RESTORE_BLOCKED_UNSAVED } from "$lib/client/lorebooks/editHistory/editHistoryCopy"
 	import { isStarterKit } from "$lib/client/lorebooks/starterKitCards"
 	import {
 		Switch,
@@ -169,14 +171,6 @@
 			strokes: z.array(z.any()).optional()
 		})
 		.superRefine((v, ctx) => {
-			// With strokes, the description is compiled from them: required
-			// only while the card is one text.
-			if (!v.strokes?.length && !v.description)
-				ctx.addIssue({
-					code: "custom",
-					path: ["description"],
-					message: "Description is required"
-				})
 			const languages = noteLanguageProblem({
 				creatorNotes: v.creatorNotes ?? "",
 				creatorNotesLang: v.creatorNotesLang ?? "",
@@ -260,6 +254,10 @@
 	 * is a note, and a failed ask just leaves it out.
 	 */
 	let castAsk = $state(0)
+	/** Changes on every save reply for this card: the Edit history asks again. */
+	let savedTick = $state(0)
+	/** A Restore from the Edit history is in flight: its save's reply refreshes the form instead of closing it. */
+	let restoringHere = false
 	let castAskedFor: number | null = null
 	$effect(() => {
 		void castAsk
@@ -840,6 +838,15 @@
 		// another tab (for a different character) silently closes this
 		// form and discards whatever is being edited here.
 		if (res.character?.id !== characterId) return
+		savedTick++
+		if (restoringHere) {
+			// A Restore runs the card's own save; show the restored values.
+			restoringHere = false
+			validationErrors = {}
+			if (characterId != null)
+				askCharacter(characterId, shownCardVersionId)
+			return
+		}
 		// Only the save THIS form sent may keep it open or move its card
 		// version; the same card saved in another tab closes it as before.
 		const mine = isSaving
@@ -943,7 +950,7 @@
 			category: characterData.category ?? "",
 			tags: characterData.tags ?? [],
 			// Strokes paused: none in the draft, so the textareas hold the
-			// stored prose and description stays required.
+			// stored prose. Only the name is required; the description may be empty.
 			strokes:
 				STROKES_ENABLED && Array.isArray(characterData.strokes)
 					? (characterData.strokes as Stroke[])
@@ -1425,7 +1432,6 @@
 							<ProseField
 								id="charDescription"
 								label="Description"
-								required
 								hint="This field will be visible in prompts"
 								rows={8}
 								bind:value={editCharacterData.description}
@@ -2115,6 +2121,19 @@
 				</p>
 			{/if}
 		</div>
+	{/if}
+	{#if mode === "edit" && shownCardVersionId !== undefined}
+		<EditHistory
+			characterVersionId={shownCardVersionId}
+			updatedAt={String(savedTick)}
+			restoreBlocked={hasChanges ? RESTORE_BLOCKED_UNSAVED : undefined}
+			onRestore={(phase) => {
+				if (phase === "start") restoringHere = true
+				else if (phase === "failed") restoringHere = false
+				else if (characterId !== undefined)
+					askCharacter(characterId, shownCardVersionId)
+			}}
+		/>
 	{/if}
 {/snippet}
 

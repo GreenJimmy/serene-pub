@@ -12,6 +12,7 @@ import type { TypedSocket } from "$lib/client/sockets/typedSocket"
 import type { SessionPageInbox } from "$lib/client/components/sessionPage/sessionPageInbox.svelte"
 import type { SessionPageData } from "$lib/client/components/sessionPage/sessionPageData.svelte"
 import type { TurnFlow } from "$lib/client/components/sessionPage/turnFlow.svelte"
+import { seatRefOf } from "$lib/client/components/sessionPage/projections/seatIdentity"
 import { createPendingSend } from "$lib/client/components/sessionPage/pendingSend"
 
 export interface ComposerFlowDeps {
@@ -37,6 +38,11 @@ export interface ComposerFlowDeps {
 	restoreDraft(content: string): void
 	/** The viewer's user id — whose pushed row is their own send landing. */
 	userId(): number | null
+	/**
+	 * Whether the viewer is an administrator: the token count is theirs alone
+	 * (`readsPrompt`), so only they ask for it.
+	 */
+	isAdmin(): boolean
 }
 
 /** The page's composer half. Registers its listeners on the inbox at once. */
@@ -47,11 +53,9 @@ export function createComposerFlow(d: ComposerFlowDeps) {
 	const loadedSessionId = $derived(d.loadedSessionId())
 	const loadedGenreId = $derived(d.loadedGenreId())
 	const newMessage = $derived(d.draft())
-	const session = $derived(d.data.session)
 	const lastSettledMessageKey = $derived(d.data.lastSettledMessageKey)
 	const currentUserPersona = $derived(d.data.currentUserPersona)
 	const ownCardlessSeat = $derived(d.data.ownCardlessSeat)
-	const isGuest = $derived(d.data.isGuest)
 	const personaRequiredOnSend = $derived(d.data.personaRequiredOnSend)
 	const composerChannel = $derived(d.data.composerChannel)
 	const markFireInFlight = () => d.turns.markFireInFlight()
@@ -165,7 +169,8 @@ export function createComposerFlow(d: ComposerFlowDeps) {
 			emit: (event, data) => socket.emit(event as any, data as any),
 			on: (event, handler) => declareInterest(event as any, handler)
 		},
-		{ sessionId: () => (Number.isFinite(sessionId) ? sessionId : null) }
+		// The tray is read once the session has loaded: a missing session asks nothing.
+		{ sessionId: () => loadedSessionId }
 	)
 	// A socket that came back has missed the pushes: ask for the tray again.
 	const releaseTrayOnConnect = onConnect(() => composerTray.load())
@@ -174,7 +179,7 @@ export function createComposerFlow(d: ComposerFlowDeps) {
 		composerTray.destroy()
 	})
 	$effect(() => {
-		if (!Number.isFinite(sessionId)) return
+		if (loadedSessionId == null) return
 		untrack(() => composerTray.load())
 	})
 	// What the reply can read moves with the session's genre and the models
@@ -216,13 +221,13 @@ export function createComposerFlow(d: ComposerFlowDeps) {
 		const _newMessage = newMessage // DO NOT REMOVE THIS LINE - REACTIVITY TRIGGER
 		if (!sessionId || !lastSettledMessageKey) return
 		if (!systemSettingsCtx.settings?.contextDebuggingEnabled) return
+		if (!d.isAdmin()) return
 		if (promptTokenCountTimeout) clearTimeout(promptTokenCountTimeout)
 		promptTokenCountTimeout = setTimeout(() => {
 			socket.emit("sessions:promptTokenCount", {
 				sessionId,
 				content: newMessage,
-				personaId:
-					session?.sessionPersonas?.[0]?.personaId || undefined,
+				personaId: currentUserPersona?.personaId || undefined,
 				role: "user"
 			})
 		}, 2000)
@@ -244,13 +249,9 @@ export function createComposerFlow(d: ComposerFlowDeps) {
 
 		// The viewer's own persona; else their named card-less player seat
 		// (no persona — the server stamps the seat, `player-seat:<id>`);
-		// else, for the session's owner only, the first seated persona. A
-		// guest never borrows another person's card.
-		const personaId =
-			currentUserPersona?.personaId ||
-			(ownCardlessSeat || isGuest
-				? undefined
-				: session?.sessionPersonas?.[0]?.personaId)
+		// else none: a send with no persona of the sender's own goes out as
+		// the sender. Nobody borrows another person's card.
+		const personaId = currentUserPersona?.personaId || undefined
 
 		// A mode whose shape has no persona system submits bare prose (19 §1:
 		// "the user is simply prose") — the server already stores a
@@ -264,9 +265,14 @@ export function createComposerFlow(d: ComposerFlowDeps) {
 			return false
 		}
 
+		const currentSeat = d.data.currentSeat
+		const ref = currentSeat ? seatRefOf(currentSeat, "player") : null
+		// Only a seat reference is sent as one; a card's reference is `personaId`'s to carry.
+		const seatRef = ref?.startsWith("player-seat:") ? ref : null
 		const msg: Sockets.SessionMessages.SendPersonaMessage.Params = {
 			sessionId,
 			personaId: personaId ?? null,
+			...(seatRef ? { seatRef } : {}),
 			content: newMessage,
 			// Where this line goes, and — through the trigger the handler
 			// makes — which channel the reply is asked for on (R-C).

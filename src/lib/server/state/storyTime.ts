@@ -42,26 +42,31 @@
  * 2026-09-24, §7): "now" still applies every dated amendment. The clock is what
  * `age` is measured against and what the prompt's current date says.
  */
+import { forPeople } from "$lib/server/pipelines/runtime/host.types"
 import type { ClockTargetV1 } from "@serene-pub/contracts"
-import { and, eq, inArray, isNotNull, or, sql, type SQL } from "drizzle-orm"
+import { and, eq, inArray, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm"
 import { getAttributeSlot, i18nText, parseStoryTime, slotField } from "@serene-pub/sdk"
 import * as schema from "$lib/server/db/schema"
 import { attachedOrOwnBookOf, ownBookOf } from "$lib/server/lorebooks/ownBook"
+import { TIMELINE_OFF_SENTENCES, bookTimelineSql, sessionTimelineOf, timelineOf, timelineOfBook } from "$lib/server/lorebooks/timeline"
 import { HISTORY_TYPE_ID, LOCATION_TYPE_ID } from "$lib/shared/entries/types"
 import {
 	datedOnReading,
 	historyEntryDate,
 	lineOfBook,
-	sessionReadingOf
+	sessionReadingOf,
+	writeDatingAt
 } from "$lib/server/state/reading"
-import { MAIN_LINE, type Line } from "$lib/shared/lorebooks/lineReading"
+import { MAIN_LINE, lineOf, type Line } from "$lib/shared/lorebooks/lineReading"
 import { memberFormOn } from "$lib/server/state/memberForm"
+import { takesBeginning } from "$lib/server/utils/lorebookEntries"
 import {
 	advanceStoryTime,
 	compareDates,
 	dateProblem,
 	clockSpanWords,
 	datesThatDoNotLand,
+	dayOnly,
 	formatDate,
 	readStoryCalendar,
 	type DatedRow,
@@ -205,8 +210,17 @@ export async function readBookStoryTime(
 	db: Db,
 	lorebookId: number
 ): Promise<BookStoryTime> {
+	return (await readBookStoryTimeWithSwitch(db, lorebookId)).time
+}
+
+/** `readBookStoryTime` plus the book's Timeline switch, read in the same select of the lorebook row. */
+async function readBookStoryTimeWithSwitch(
+	db: Db,
+	lorebookId: number
+): Promise<{ time: BookStoryTime; timelineEnabled: boolean }> {
 	const [book] = await db
 		.select({
+			timelineEnabled: bookTimelineSql(),
 			storyCalendar: schema.lorebooks.storyCalendar,
 			storyClockYear: schema.lorebooks.storyClockYear,
 			storyClockMonth: schema.lorebooks.storyClockMonth,
@@ -229,11 +243,14 @@ export async function readBookStoryTime(
 		.from(schema.lorebookBranches)
 		.where(eq(schema.lorebookBranches.lorebookId, lorebookId))
 	return {
-		lorebookId,
-		calendar: readStoryCalendar(book?.storyCalendar ?? null),
-		clocks: {
-			main: clockOf(book),
-			branches: branches.map((b) => ({ branchId: b.id, clock: clockOf(b) }))
+		timelineEnabled: timelineOf(book),
+		time: {
+			lorebookId,
+			calendar: readStoryCalendar(book?.storyCalendar ?? null),
+			clocks: {
+				main: clockOf(book),
+				branches: branches.map((b) => ({ branchId: b.id, clock: clockOf(b) }))
+			}
 		}
 	}
 }
@@ -247,6 +264,8 @@ const historyDate = historyEntryDate
  *
  * `branchId` null is main. The label is set only when the book declares a
  * calendar — free-form callers keep spelling the parts as they always have.
+ *
+ * Null when the book has no timeline (`lorebooks/timeline.ts`): its story has no present.
  */
 export async function storyNowOf(
 	db: Db,
@@ -264,7 +283,8 @@ export async function storyNowOf(
 	} = {}
 ): Promise<StoryNow | null> {
 	if (!lorebookId) return null
-	const time = await readBookStoryTime(db, lorebookId)
+	const { time, timelineEnabled } = await readBookStoryTimeWithSwitch(db, lorebookId)
+	if (!timelineEnabled) return null
 	const clock =
 		branchId == null
 			? time.clocks.main
@@ -353,33 +373,118 @@ async function sessionStoryClockRow(db: Db, sessionId: number) {
 /**
  * **A session's story now** (P3): its own clock when it has one, else its
  * line's present — on its line, with the fork cut. Null with no book, or a
- * book with no present. What the prompt's `currentDate` reads.
+ * book with no present (or no timeline). What the prompt's `currentDate` reads.
  */
-export async function sessionStoryNowOf(db: Db, sessionId: number): Promise<StoryNow | null> {
+export async function sessionStoryNowOf(
+	db: Db,
+	sessionId: number,
+	/** The session's reading as `sessionReadingOf` gives it, when the caller holds it; absent reads it. */
+	givenReading?: Awaited<ReturnType<typeof sessionReadingOf>>
+): Promise<StoryNow | null> {
 	const row = await sessionStoryClockRow(db, sessionId)
 	if (!row) return null
 	// 🚧 pr-6 (§B-3a): no shared book — the session's own book.
 	const book = row.lorebookId ?? (await ownBookOf(db, sessionId))?.id ?? null
 	if (book == null) return null
-	const reading = await sessionReadingOf(db, sessionId)
+	const reading = givenReading !== undefined ? givenReading : await sessionReadingOf(db, sessionId)
 	return storyNowOf(db, book, reading?.branchId ?? null, {
 		sessionStoryClock: clockOf(row),
 		line: reading?.line ?? null
 	})
 }
 
-/** 🚧 Where a clock starts when its story has neither a clock nor a present: Year 1, month 1, day 1, 00:00. */
-const FIRST_STORY_DAY: StoryClock = { year: 1, month: 1, day: 1, hour: 0, minute: 0 }
+/**
+ * **What date a write of play carries**: the one answer every
+ * pipeline lore write asks. Callers switch on the kind; no caller reads a
+ * nullable date and decides for itself.
+ *
+ * - `dated`: the session's lorebook keeps a timeline and the story has a now.
+ *   `date` is that now's day (year, month|null, day|null) — never null.
+ *   `hangsOn` is the history entry a write hangs on (`writeDatingAt`); it may
+ *   be null before the line's first dated history entry, and that is legal
+ *   (plan A22, 2026-09-30). It is for rows that store only `history_entry_id`.
+ * - `timeless`: the session's lorebook keeps no timeline.
+ * - `undatable`: a timeline and no date at all (an existing, never-dated
+ *   lorebook): a history write is refused, every other write is stored undated.
+ */
+export type LoreWriteDate =
+	| { kind: "dated"; date: StoryDate; hangsOn: number | null }
+	| { kind: "timeless" }
+	| { kind: "undatable" }
+
+async function readLoreWriteDate(db: Db, sessionId: number): Promise<LoreWriteDate> {
+	const reading = await sessionReadingOf(db, sessionId)
+	if (!reading) return (await sessionTimelineOf(db, sessionId)) ? { kind: "undatable" } : { kind: "timeless" }
+	if (reading.timelineOff) return { kind: "timeless" }
+	const now = await sessionStoryNowOf(db, sessionId)
+	if (!now) return { kind: "undatable" }
+	return {
+		kind: "dated",
+		date: dayOnly(now),
+		hangsOn: (await writeDatingAt(db, reading))?.historyEntryId ?? null
+	}
+}
+
+/** The date a write of play carries; see `LoreWriteDate`. */
+export async function loreWriteDateOf(db: Db, sessionId: number): Promise<LoreWriteDate> {
+	return readLoreWriteDate(db, sessionId)
+}
+
+/**
+ * 🚧 ★ name. **The one rule for story time in what a run reads** (owner D56,
+ * 2026-11-16): on a lorebook that keeps no timeline every story-time value a
+ * run can read — a date, a clock, a calendar, a day mark — is `null`, whatever
+ * is stored (stored values are ignored, never cleared). Pure: `timelineOff` is
+ * a fact the read already holds (`reading.timelineOff`, or the same switch read
+ * in its own select through `timelineOf`), so it costs no statement. Each
+ * host read and binding that hands a run a time field passes it through here
+ * (`pipelines/runtime/storyTimeRead.guard.test.ts`). ⚠ Not `loreWriteDateOf`
+ * (the date a write carries), and not what a person sees on the client.
+ */
+export function timelessNull<T>(timelineOff: boolean | undefined, value: T | null | undefined): T | null {
+	return timelineOff === true ? null : (value ?? null)
+}
+
+/** ★ copy: why a write of play that must carry the story's date, and arrived without one, is refused. */
+export const UNDATED_LORE_WRITE_SENTENCE =
+	"This lorebook keeps a timeline, so this write needs the story's date, and it arrived without one. Nothing was written."
+
+/**
+ * The backstop: the sentence when the session's write must be dated and `date`
+ * is missing; else null. Reads the kind through `readLoreWriteDate`, not
+ * `loreWriteDateOf`, so a test that mocks the latter still meets the truth here.
+ */
+export async function undatedLoreWriteRefusal(
+	db: Db,
+	sessionId: number,
+	date: StoryDate | null | undefined
+): Promise<string | null> {
+	if (date != null) return null
+	return (await readLoreWriteDate(db, sessionId)).kind === "dated" ? UNDATED_LORE_WRITE_SENTENCE : null
+}
+
+/** Why a clock move on a story with neither a clock nor a present is refused. */
+export const UNDATED_MOVE_SENTENCE =
+	"This story has no date yet, so its clock can't move. Set the story clock in the lorebook's Book settings first."
 
 /** A refusal to move a session's clock, as a sentence a person can read. */
-export class StoryClockRefusal extends Error {}
+export class StoryClockRefusal extends Error {
+	/** `forPeople` marks a message the people in the session can act on; unmarked messages are detail. */
+	constructor(message: string, opts?: { forPeople?: boolean }) {
+		super(message)
+		if (opts?.forPeople) forPeople(this, message)
+	}
+}
+
+/** A refusal to move a clock because the governing book's timeline is off. */
+export class TimelineOffRefusal extends StoryClockRefusal {}
 
 /**
  * **Advance a session's story clock** by `by` of `unit` (§5 `advance(n, unit)`):
  * through the book's calendar, by the smallest-part rule in a free-form book
  * (`advanceStoryTime`). A session with no clock of its own starts from its
- * line's present; a story with neither a clock nor a present starts on its
- * first day (`FIRST_STORY_DAY`) and the clock is stored. Writes the session's
+ * line's present; a story with neither a clock nor a present is refused
+ * (`UNDATED_MOVE_SENTENCE`) and nothing is written. Writes the session's
  * clock only — never the book's.
  *
  * Throws `StoryClockRefusal` — and writes nothing — with no session or a
@@ -404,11 +509,9 @@ export async function advanceSessionStoryClock(
  * has passed; `tomorrow` is always tomorrow's; `today` is a no-op (`by: 0`, nothing
  * written) when the clock stands at the moment and refused with a sentence when it is past it. A clock with
  * no time of day reads as 00:00. Same refusals and locks as
- * `advanceSessionStoryClock`. A story with no clock and no present starts on
- * its first day (`FIRST_STORY_DAY`) and the clock is stored, as any later move
- * from a present stores it (M1 E-fix T-4: a genre's create move set no clock,
- * and every later move began from a dated entry's 00:00 instead); a move by an
- * amount starts it the same way.
+ * `advanceSessionStoryClock`. A story with no clock and no present is refused
+ * (`UNDATED_MOVE_SENTENCE`), nothing written; a move from a present stores the
+ * session's clock (M1 E-fix T-4).
  */
 export async function advanceSessionStoryClockTo(
 	db: Db,
@@ -439,18 +542,18 @@ export async function advanceSessionStoryClockTo(
 
 /**
  * Where a session's clock move starts: its own clock, else its line's present,
- * else the story's first day. `present` is null when the first day is the
- * start, so the caller knows the story had no clock. The one reader: the move
- * itself and the dry run (`clockMoveProblem`) both ask here.
+ * else null: a story with neither is refused, never started at a first day.
+ * The one reader: the move itself and the dry run (`clockMoveProblem`) both
+ * ask here.
  */
 export async function storyMoveStartOf(
 	db: Db,
 	sessionId: number,
 	row: ClockColumns
-): Promise<{ start: StoryClock; present: StoryClock | null }> {
-	const present =
+): Promise<StoryClock | null> {
+	return (
 		clockOf(row) ?? (await sessionStoryNowOf(db, sessionId).then((n) => (n ? clockOfNow(n) : null)))
-	return { start: present ?? FIRST_STORY_DAY, present }
+	)
 }
 
 async function moveSessionStoryClock(
@@ -479,13 +582,15 @@ async function moveSessionStoryClock(
 			throw new StoryClockRefusal(
 				"This session's lorebook changed while its clock was being advanced. Try again."
 			)
-		const { start, present } = await storyMoveStartOf(tx, sessionId, row)
+		if (!(await timelineOfBook(tx, lorebookId))) throw new TimelineOffRefusal(TIMELINE_OFF_SENTENCES.clock)
+		const start = await storyMoveStartOf(tx, sessionId, row)
+		if (!start) throw new StoryClockRefusal(UNDATED_MOVE_SENTENCE, { forPeople: true })
 		const calendar = await bookCalendarOf(tx, lorebookId)
 		const planned = step(compactClock(start))
 		// 🚧 A `to` move that does not move (`today` at this very minute): nothing written.
 		if (planned.noop) {
 			// … but a clock that starts here is stored: the story has one from now on.
-			if (!present) await tx.update(schema.sessions).set(clockColumns(start)).where(eq(schema.sessions.id, sessionId))
+			if (!clockOf(row)) await tx.update(schema.sessions).set(clockColumns(start)).where(eq(schema.sessions.id, sessionId))
 			return { clock: compactClock(start), label: formatDate(start, calendar), from: compactClock(start), by: 0, unit: planned.unit }
 		}
 		const { by, unit } = planned
@@ -816,3 +921,417 @@ export async function sessionStatsThatDoNotLand(
 	})
 	return datesThatDoNotLand(rows, calendar)
 }
+
+/**
+ * **Today** — the date and time of day of instant `at` in IANA zone
+ * `timeZone`, else the server's own zone. An unknown zone falls back to the
+ * server's. Injectable through `at` (no module-level setter).
+ *
+ * 🚧 "Today's real date" is the lead's reading of the owner's "default to
+ * real calendar" (DISCUSS-LATER D49b), not yet ruled.
+ */
+export function storyToday(timeZone: string | null, at: Date = new Date()): StoryClock {
+	const parts = (zone: string | undefined) =>
+		new Intl.DateTimeFormat("en-US", {
+			...(zone ? { timeZone: zone } : {}),
+			hourCycle: "h23",
+			year: "numeric",
+			month: "numeric",
+			day: "numeric",
+			hour: "numeric",
+			minute: "numeric"
+		}).formatToParts(at)
+	let formatted: Intl.DateTimeFormatPart[]
+	try {
+		formatted = parts(timeZone || undefined)
+	} catch (err) {
+		if (!(err instanceof RangeError)) throw err
+		formatted = parts(undefined)
+	}
+	const part = (type: Intl.DateTimeFormatPartTypes) =>
+		Number(formatted.find((p) => p.type === type)?.value)
+	return {
+		year: part("year"),
+		month: part("month"),
+		day: part("day"),
+		hour: part("hour"),
+		minute: part("minute")
+	}
+}
+
+/** The session owner's `users.timeZone`, else null (the server's zone) — as `pipelines/routines/tick.ts` reads it. */
+export async function ownerTimeZoneOf(db: Db, userId: number): Promise<string | null> {
+	const [owner] = await db
+		.select({ timeZone: schema.users.timeZone })
+		.from(schema.users)
+		.where(eq(schema.users.id, userId))
+		.limit(1)
+	return owner?.timeZone || null
+}
+
+/** Where a new session on a lorebook line starts (`storyStartOf`). */
+export type StoryStart =
+	| { cause: "undated" }
+	| { cause: "present"; clock: StoryClock }
+	| { cause: "latest"; clock: StoryClock }
+	| { cause: "today"; clock: StoryClock }
+	| { cause: "asks" }
+
+/**
+ * 🚧 **Where a NEW session on a lorebook line starts**: the line's most
+ * recently active point, else today.
+ *
+ * 1. Timeline off → `undated`.
+ * 2. The line's present (`storyNowOf`: its clock, else its newest history
+ *    entry it reads) → `present`; the session stores nothing and follows it.
+ * 3. Else the latest dated row the line reads (unheld entry amendments, cast
+ *    versions, cast amendments, entry Beginnings, presence arrivals) →
+ *    `latest`. Never read from sessions' clocks, scenes or message stamps.
+ * 4. Else today's date, with no time of day (`storyToday`): `today` when the book is free-form or its
+ *    calendar places that date, `asks` when it does not.
+ */
+export async function storyStartOf(
+	db: Db,
+	args: {
+		lorebookId: number
+		branchId: number | null
+		line?: Line | null
+		timeZone?: string | null
+		at?: Date
+		/** The book's dated rows, when the caller shares one load with `forkAtNowOf`. */
+		shared?: DatedRowsShared
+	}
+): Promise<StoryStart> {
+	const { lorebookId, branchId } = args
+	if (!(await timelineOfBook(db, lorebookId))) return { cause: "undated" }
+	const line: Line =
+		args.line ?? (branchId == null ? MAIN_LINE : await lineOfBook(db, lorebookId, branchId))
+	const now = await storyNowOf(db, lorebookId, branchId, { line })
+	if (now) return { cause: "present", clock: clockOfNow(now) }
+
+	const best = latestDateOnLine(
+		await datedRowCandidatesOf(db, lorebookId, false, args.shared),
+		branchId,
+		line
+	)
+	if (best) return { cause: "latest", clock: clockOfDay(best) }
+
+	// Today's date alone, no time of day: a genre's own move sets the hour.
+	const todayNow = storyToday(args.timeZone ?? null, args.at)
+	const today: StoryClock = { year: todayNow.year, month: todayNow.month, day: todayNow.day, hour: null, minute: null }
+	const calendar = await bookCalendarOf(db, lorebookId)
+	if (!calendar || clockProblem(today, calendar) == null) return { cause: "today", clock: today }
+	return { cause: "asks" }
+}
+
+/** A day as the clock that stores it: a day without a month dropped, no time of day. */
+function clockOfDay(d: StoryDate): StoryClock {
+	return { year: d.year, month: d.month ?? null, day: d.month != null ? (d.day ?? null) : null, hour: null, minute: null }
+}
+
+/** A dated row a line may read; `forkOnly` marks a row only a fork date weighs (`storyStartOf` does not). */
+type DatedCandidate = { branchId: number | null; date: StoryDate; forkOnly?: boolean }
+
+/** The book's dated rows, loaded by the first reader that needs them and shared with the next in one reply. */
+type DatedRowsShared = { rows?: DatedCandidate[] }
+
+/**
+ * The dated rows a line may read, as `{ branchId, date }`: unheld entry
+ * amendments, cast versions, cast amendments, entry Beginnings and presence
+ * arrivals. For a fork date (`forFork`) also everything the reading rule cuts
+ * by date: every entry whose fields carry a numeric `year` (history entries
+ * included; `entryOnReadingSql` cuts them all) and the opening day of every
+ * unfiled scene (`sceneDay`'s rule: `scenes/unfiledScenesByEntry.ts` cuts
+ * them). Never sessions' clocks or message stamps. Loaded once per book,
+ * judged per line by `latestDateOnLine`; dates are raw here, a fork date
+ * weighs only those `placeableDate` accepts.
+ */
+async function datedRowCandidatesOf(
+	db: Db,
+	lorebookId: number,
+	forFork: boolean,
+	shared?: DatedRowsShared
+): Promise<DatedCandidate[]> {
+	if (shared) {
+		shared.rows ??= await datedRowCandidatesOf(db, lorebookId, true)
+		return forFork ? shared.rows : shared.rows.filter((r) => !r.forkOnly)
+	}
+	const out: DatedCandidate[] = []
+	const add = (row: { branchId: number | null }, date: StoryDate | null, forkOnly = false) => {
+		if (date) out.push({ branchId: row.branchId, date, ...(forkOnly && { forkOnly: true }) })
+	}
+	const dateOf = (r: { year: number | null; month: number | null; day: number | null }): StoryDate | null =>
+		r.year == null ? null : { year: r.year, month: r.month, day: r.day }
+
+	const entries = await db
+		.select({
+			typeId: schema.lorebookEntries.typeId,
+			fields: schema.lorebookEntries.fields,
+			branchId: schema.lorebookEntries.branchId
+		})
+		.from(schema.lorebookEntries)
+		.where(eq(schema.lorebookEntries.lorebookId, lorebookId))
+	for (const e of entries) {
+		if (takesBeginning(e.typeId)) add(e, historyEntryDate(e.fields))
+		else if (forFork) add(e, historyEntryDate(e.fields), true)
+	}
+	const amendments = await db
+		.select()
+		.from(schema.entryAmendments)
+		.where(and(eq(schema.entryAmendments.lorebookId, lorebookId), sql`${schema.entryAmendments.base} IS NULL`))
+	for (const a of amendments) add(a, dateOf(a))
+	const versions = await db
+		.select()
+		.from(schema.characterVersions)
+		.where(
+			and(
+				eq(schema.characterVersions.lorebookId, lorebookId),
+				isNotNull(schema.characterVersions.castMemberId),
+				isNotNull(schema.characterVersions.year)
+			)
+		)
+	for (const v of versions) add(v, dateOf(v))
+	const castAmendments = await db
+		.select()
+		.from(schema.castAmendments)
+		.where(eq(schema.castAmendments.lorebookId, lorebookId))
+	for (const a of castAmendments) add(a, dateOf(a))
+	const presences = await db
+		.select()
+		.from(schema.castPresences)
+		.where(eq(schema.castPresences.lorebookId, lorebookId))
+	for (const p of presences) add(p, { year: p.fromYear, month: p.fromMonth, day: p.fromDay })
+	if (forFork) {
+		const unfiled = await db
+			.select()
+			.from(schema.scenes)
+			.where(
+				and(
+					eq(schema.scenes.lorebookId, lorebookId),
+					isNull(schema.scenes.historyEntryId),
+					isNotNull(schema.scenes.openedStoryClockYear)
+				)
+			)
+		for (const s of unfiled)
+			add(
+				{ branchId: s.branchId ?? null },
+				dayOnly({
+					year: s.openedStoryClockYear!,
+					month: s.openedStoryClockMonth ?? null,
+					day: s.openedStoryClockDay ?? null
+				}),
+				true
+			)
+	}
+	return out
+}
+
+/** The largest whole number the `integer` columns that store a date hold. */
+const DATE_PART_MAX = 2147483647
+
+/** A part as the SQL reader reads it (`numeric::int`: nearest whole number, halves away from zero). */
+const partAsRead = (n: number | null | undefined): number | null =>
+	n == null ? null : (Math.sign(n) * Math.round(Math.abs(n))) || 0
+
+/**
+ * The day a fork date may take for a row dated `date`, or null when none can
+ * be stored. Parts are read as `historyDateColumns` reads them (whole numbers,
+ * each within the `integer` columns); the day is then the least one at or
+ * after the row on the cut's own order, `(year, month ?? 0, day ?? 0)`: a month
+ * below 1 or none with a day reads as month 0 and so lands on month 1; a day
+ * below 1 or none is no day. It must land on the book's calendar, the check a
+ * hand-made fork date gets (`dateProblem`).
+ */
+export function placeableDate(date: StoryDate, calendar: StoryCalendar | null): StoryDate | null {
+	const year = partAsRead(date.year)
+	const m = partAsRead(date.month)
+	const d = partAsRead(date.day)
+	if ([year, m, d].some((p) => p != null && Math.abs(p) > DATE_PART_MAX) || year == null) return null
+	const month = m != null && m >= 1 ? m : m != null && m < 0 ? null : d != null && d >= 1 ? 1 : null
+	const day = month != null && m != null && m >= 1 && d != null && d >= 1 ? d : null
+	const placed: StoryDate = { year, month, day }
+	return dateProblem({ ...placed, hour: null, minute: null }, calendar) == null ? placed : null
+}
+
+/** Splits rows into those a fork date may weigh (as the day `placeableDate` gives) and those no fork date can express. */
+function placeRows(
+	rows: readonly DatedCandidate[],
+	calendar: StoryCalendar | null
+): { placeable: DatedCandidate[]; unplaceable: DatedCandidate[] } {
+	const placeable: DatedCandidate[] = []
+	const unplaceable: DatedCandidate[] = []
+	for (const row of rows) {
+		const date = placeableDate(row.date, calendar)
+		if (date) placeable.push({ ...row, date })
+		else unplaceable.push(row)
+	}
+	return { placeable, unplaceable }
+}
+
+/** The latest of `rows` the line reads at now (`datedOnReading`), or null. */
+function latestDateOnLine(
+	rows: readonly { branchId: number | null; date: StoryDate }[],
+	branchId: number | null,
+	line: Line
+): StoryDate | null {
+	const reading = { branchId, moment: null, forkedAt: null, line }
+	let best: StoryDate | null = null
+	for (const row of rows) {
+		if (!datedOnReading(row, row.date, reading)) continue
+		if (!best || compareDates(row.date, best) > 0) best = row.date
+	}
+	return best
+}
+
+/** 🚧 Where a new fork starts (`forkDateFor`). */
+export type ForkDate =
+	| { cause: "undated" }
+	| { cause: "moment" | "present" | "latest"; date: StoryDate }
+	| { cause: "asks" }
+
+/** The fork date of one line, from its present (a clock or null) and the candidate rows. */
+function forkDateOfLine(
+	present: StoryClock | null,
+	candidates: readonly { branchId: number | null; date: StoryDate }[],
+	branchId: number | null,
+	line: Line
+): ForkDate {
+	const presentDay = present ? dayOnly(present) : null
+	const latest = latestDateOnLine(candidates, branchId, line)
+	const latestDay = latest ? dayOnly(latest) : null
+	if (presentDay && (!latestDay || compareDates(presentDay, latestDay) >= 0))
+		return { cause: "present", date: presentDay }
+	if (latestDay) return { cause: "latest", date: latestDay }
+	return { cause: "asks" }
+}
+
+/**
+ * 🚧 **Where a new fork of a line starts.** The one rule:
+ *
+ * 1. Timeline off → `undated`.
+ * 2. A given `moment` with a year → `moment`, as a day.
+ * 3. Else the later of the line's present (`storyNowOf`, as a day) and the
+ *    latest dated row the line reads (the rows `storyStartOf` reads, plus
+ *    history entries) → `present` or `latest` (equal: `present`).
+ * 4. Neither → `asks`: the person chooses. Today's date is never used.
+ */
+export async function forkDateFor(
+	db: Db,
+	args: {
+		lorebookId: number
+		branchId: number | null
+		line?: Line | null
+		moment?: StoryDate | null
+	}
+): Promise<ForkDate> {
+	const { lorebookId, branchId } = args
+	if (!(await timelineOfBook(db, lorebookId))) return { cause: "undated" }
+	if (args.moment && Number.isFinite(args.moment.year))
+		return { cause: "moment", date: dayOnly(args.moment) }
+	const line: Line =
+		args.line ?? (branchId == null ? MAIN_LINE : await lineOfBook(db, lorebookId, branchId))
+	const now = await storyNowOf(db, lorebookId, branchId, { line })
+	const { placeable } = placeRows(
+		await datedRowCandidatesOf(db, lorebookId, true),
+		await bookCalendarOf(db, lorebookId)
+	)
+	return forkDateOfLine(now ? clockOfNow(now) : null, placeable, branchId, line)
+}
+
+/**
+ * 🚧 Where a fork made at now from each line of the book starts, for the
+ * lines' `presents` already read: the dated rows are loaded once and each line
+ * is judged by the rule `forkDateFor` uses. `null` = the person chooses (or
+ * the book keeps no timeline).
+ */
+export async function forkAtNowOf(
+	db: Db,
+	lorebookId: number,
+	presents: {
+		main: StoryClock | null
+		branches: { branchId: number; present: StoryClock | null }[]
+	},
+	shared?: DatedRowsShared
+): Promise<{ main: StoryClock | null; branches: { branchId: number; date: StoryClock | null }[] }> {
+	const read = await forkAtNowWithBlocksOf(db, lorebookId, presents, shared)
+	return {
+		main: read.main.date,
+		branches: read.branches.map((b) => ({ branchId: b.branchId, date: b.date }))
+	}
+}
+
+/**
+ * `forkAtNowOf`, and for each line the newest row it reads that no fork date
+ * can express (`blocked`: out of the stored range or off the book's calendar);
+ * a caller that writes a date (the fork dates pass) leaves a line whose date
+ * would sit before it.
+ */
+export async function forkAtNowWithBlocksOf(
+	db: Db,
+	lorebookId: number,
+	presents: {
+		main: StoryClock | null
+		branches: { branchId: number; present: StoryClock | null }[]
+	},
+	shared?: DatedRowsShared
+): Promise<{
+	main: { date: StoryClock | null; blocked: StoryDate | null }
+	branches: { branchId: number; date: StoryClock | null; blocked: StoryDate | null }[]
+}> {
+	if (!(await timelineOfBook(db, lorebookId)))
+		return {
+			main: { date: null, blocked: null },
+			branches: presents.branches.map((b) => ({ branchId: b.branchId, date: null, blocked: null }))
+		}
+	const { placeable: candidates, unplaceable } = placeRows(
+		await datedRowCandidatesOf(db, lorebookId, true, shared),
+		await bookCalendarOf(db, lorebookId)
+	)
+	const branches = await db
+		.select({
+			id: schema.lorebookBranches.id,
+			forkedFromBranchId: schema.lorebookBranches.forkedFromBranchId,
+			forkYear: schema.lorebookBranches.forkYear,
+			forkMonth: schema.lorebookBranches.forkMonth,
+			forkDay: schema.lorebookBranches.forkDay
+		})
+		.from(schema.lorebookBranches)
+		.where(eq(schema.lorebookBranches.lorebookId, lorebookId))
+	const dateOn = (present: StoryClock | null, branchId: number | null) => {
+		const line = branchId == null ? MAIN_LINE : lineOf(branchId, branches)
+		const fork = forkDateOfLine(present, candidates, branchId, line)
+		return {
+			date: "date" in fork ? clockOfDay(fork.date) : null,
+			blocked: latestDateOnLine(unplaceable, branchId, line)
+		}
+	}
+	return {
+		main: dateOn(presents.main, null),
+		branches: presents.branches.map((b) => ({ branchId: b.branchId, ...dateOn(b.present, b.branchId) }))
+	}
+}
+
+/**
+ * 🚧 The date a branch session's first write forks its line at: its reading
+ * (`sessionReadingOf`, given or read) through `forkDateFor`, the session's
+ * clock (else the line's stored clock) as the moment. No reading, or a book
+ * with its timeline off → `undated`.
+ */
+export async function sessionForkDateFor(
+	db: Db,
+	sessionId: number,
+	reading?: Awaited<ReturnType<typeof sessionReadingOf>>
+): Promise<ForkDate> {
+	const read = reading === undefined ? await sessionReadingOf(db, sessionId) : reading
+	if (!read || read.timelineOff) return { cause: "undated" }
+	return forkDateFor(db, {
+		lorebookId: read.lorebookId,
+		branchId: read.branchId,
+		line: read.line,
+		moment: read.moment
+	})
+}
+
+/** ★ copy */
+export const NEW_LINE_NEEDS_DATE_SENTENCE =
+	"This lorebook keeps a timeline, so a new line needs the date it starts. Choose a date and fork again."

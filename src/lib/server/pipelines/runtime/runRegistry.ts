@@ -16,6 +16,7 @@
  */
 
 import type { RunKind, StatusText } from "@serene-pub/sdk"
+import { runHoldsReruns } from "$lib/shared/sessions/runsInProgress"
 
 /**
  * What a run is FOR, as the message's own Stop reads it.
@@ -33,9 +34,11 @@ import type { RunKind, StatusText } from "@serene-pub/sdk"
  *  · `maintenance` — nothing a person is watching from the composer; never
  *    stopped by a message's Stop. Reserved: nothing registers one yet.
  *  · 🚧 `routine` — a routine's run (PLAN-layering D7, R13; 2026-10-20):
- *    nobody pressed anything, so a message's Stop never reaches it and it
- *    never makes the session "generating" — a person's work goes ahead of
- *    it, never behind it.
+ *    nobody pressed anything. Swipe, regenerate, retake (*Regenerate the last
+ *    turn*), Back and delete wait for it (the held re-run actions,
+ *    `$lib/shared/sessions/runsInProgress`). It never makes the session
+ *    "generating" and never greys Send; sending a line, Continue, Edit and
+ *    Forward never wait for it, and a message's Stop never reaches it.
  */
 export type { RunKind } from "@serene-pub/sdk"
 
@@ -104,6 +107,30 @@ export interface RunHandle {
 	 * one, and only when the run died.
 	 */
 	status?: StatusText
+	/**
+	 * The name a person knows this run by — a routine's label, an action's
+	 * shown name — set by the starter when it knows one. Absent: the shown
+	 * name is read elsewhere (`runShownName`). Never a model, connection or
+	 * prompt name.
+	 */
+	name?: string
+	/** The line (message id) whose arrival caused this run — a routine woken by a reply's line. */
+	readsMessageId?: number
+	/**
+	 * 🚧 The channel (stored string) this run is about: a reply's channel, an
+	 * action's, a line-bound run's line's. Set when the run registers, else
+	 * once from the row of the line it reads or fills. Who may hear a run's
+	 * frames reads it (`channels/lanePush.ts`), so one run is heard whole by a
+	 * person or not at all. Absent: the run is about no channel, and everyone
+	 * in the session hears it.
+	 */
+	aboutChannel?: string
+	/**
+	 * Waiting at a review gate for a person to decide. A parked run holds
+	 * nothing: it does not block re-run and remove actions. Set and cleared
+	 * only by `setParked`.
+	 */
+	parked?: true
 	controller: AbortController
 	startedAt: number
 	/**
@@ -117,6 +144,26 @@ export interface RunHandle {
 	 */
 	cancelledBy?: string
 	cancelReason?: string
+	/**
+	 * 🚧 What this run has shown the model and may later replace, by kind: the
+	 * keys (stored as strings) of the things it earmarked. Lives and dies with
+	 * the handle: it is cleared by `finish` and by nothing else, so a parked or
+	 * stopped run still answers until it has finished.
+	 */
+	earmarks?: Map<EarmarkKind, Set<string>>
+}
+
+/** 🚧 What a run can earmark; `entry` is a lorebook entry id. */
+export type EarmarkKind = "entry"
+
+/** 🚧 A live run that earmarks something, as `earmarkedBy` reports it. */
+export type EarmarkHolder = {
+	runId: string
+	userId: number
+	sessionId?: number
+	specId?: string
+	kind: RunKind
+	startedAt: number
 }
 
 const runs = new Map<string, RunHandle>()
@@ -134,6 +181,11 @@ export function runSessionOf(runId: string): number | undefined {
 /** 🚧 Is this registered run line-bound (`RunHandle.lineBound`)? False when none is registered under the id. */
 export function runLineBoundOf(runId: string): boolean {
 	return runs.get(runId)?.lineBound === true
+}
+
+/** The channel a registered run is about (`RunHandle.aboutChannel`); undefined when it has none or is not registered. */
+export function runChannelOf(runId: string): string | undefined {
+	return runs.get(runId)?.aboutChannel
 }
 
 /**
@@ -238,6 +290,12 @@ export function start(args: {
 	liveRow?: number
 	action?: string
 	lineBound?: true
+	/** The shown name, when the starter knows it (`RunHandle.name`). */
+	name?: string
+	/** The line that caused the run, when one did (`RunHandle.readsMessageId`). */
+	readsMessageId?: number
+	/** The channel the run is about, when the starter knows it (`RunHandle.aboutChannel`). */
+	aboutChannel?: string
 }): RunHandle {
 	// A repeated id means a client re-sent; the older run is the stale one.
 	// Its own reason, not the user-cancel one: nobody pressed anything, and a
@@ -252,6 +310,7 @@ export function start(args: {
 			// below — see `RunStop.idReused`.
 			true
 		)
+	parkedGates.delete(args.runId)
 	const handle: RunHandle = {
 		...args,
 		controller: new AbortController(),
@@ -298,6 +357,38 @@ export function cancelAs(runId: string, by: string, reason: string): boolean {
 	return true
 }
 
+/** How many review gates each run is parked at; an entry exists only while it is above zero. */
+const parkedGates = new Map<string, number>()
+
+/**
+ * A run parked at (`on`) or released from (`!on`) a review gate. A COUNT, not
+ * a boolean: a run that waits at two gates is parked until both are decided,
+ * so `parked` is set while any gate waits. A run id nothing matches is a
+ * no-op (a preview, a run that already finished).
+ */
+export function setParked(runId: string, on: boolean): void {
+	const handle = runs.get(runId)
+	if (!handle) return
+	const count = Math.max(0, (parkedGates.get(runId) ?? 0) + (on ? 1 : -1))
+	if (count > 0) {
+		parkedGates.set(runId, count)
+		handle.parked = true
+	} else {
+		parkedGates.delete(runId)
+		delete handle.parked
+	}
+}
+
+/**
+ * The registered run whose cancellation `signal` is — the review gate is
+ * handed only a signal. Undefined for a signal no registered run owns (a
+ * preview, a test, a run already finished).
+ */
+export function runOfSignal(signal: AbortSignal): RunHandle | undefined {
+	for (const handle of runs.values()) if (handle.controller.signal === signal) return handle
+	return undefined
+}
+
 /**
  * The row a run is filling, told to the registry the moment it exists.
  *
@@ -322,11 +413,19 @@ export function setStatus(runId: string, status: StatusText | undefined): void {
 
 /**
  * What each session's newest in-flight run is doing, for the session list:
- * one status per session, the most recently started run's. A session with no
- * run in flight, or whose runs have set no status, is absent.
+ * per session, the most recently started run's status, its id and the channel
+ * it is about (`aboutChannel`, absent when it has none), so the list can show
+ * a person who cannot read that channel the neutral words instead. A session
+ * with no run in flight, or whose runs have set no status, is absent.
  */
-export function statusesBySession(): Map<number, StatusText> {
-	const out = new Map<number, { status: StatusText; startedAt: number }>()
+export function statusesBySession(): Map<
+	number,
+	{ status: StatusText; runId: string; aboutChannel?: string; holdsDoor: boolean }
+> {
+	const out = new Map<
+		number,
+		{ status: StatusText; runId: string; aboutChannel?: string; holdsDoor: boolean; startedAt: number }
+	>()
 	for (const handle of runs.values()) {
 		if (handle.sessionId === undefined || !handle.status) continue
 		// A line-bound run (speaking a line) is shown on its line only.
@@ -335,10 +434,13 @@ export function statusesBySession(): Map<number, StatusText> {
 		if (!held || handle.startedAt > held.startedAt)
 			out.set(handle.sessionId, {
 				status: handle.status,
+				runId: handle.runId,
+				...(handle.aboutChannel !== undefined ? { aboutChannel: handle.aboutChannel } : {}),
+				holdsDoor: runHoldsReruns({ kind: handle.kind, since: handle.startedAt, parked: handle.parked }),
 				startedAt: handle.startedAt
 			})
 	}
-	return new Map([...out].map(([id, v]) => [id, v.status]))
+	return new Map([...out].map(([id, { startedAt: _at, ...v }]) => [id, v]))
 }
 
 /**
@@ -381,9 +483,43 @@ export function cancelSession(
 	return stopped
 }
 
+/**
+ * 🚧 Earmark keys on a registered run until it finishes. A no-op when no run
+ * is registered under the id (a preview, a test, a dry run).
+ */
+export function earmark(
+	runId: string,
+	kind: EarmarkKind,
+	keys: Iterable<number | string>
+): void {
+	const handle = runs.get(runId)
+	if (!handle) return
+	const marks = (handle.earmarks ??= new Map())
+	let set = marks.get(kind)
+	if (!set) marks.set(kind, (set = new Set()))
+	for (const key of keys) set.add(String(key))
+}
+
+/** 🚧 The live runs that earmark this key, oldest first. */
+export function earmarkedBy(kind: EarmarkKind, key: number | string): EarmarkHolder[] {
+	const k = String(key)
+	return [...runs.values()]
+		.filter((h) => h.earmarks?.get(kind)?.has(k))
+		.sort((a, b) => a.startedAt - b.startedAt)
+		.map((h) => ({
+			runId: h.runId,
+			userId: h.userId,
+			sessionId: h.sessionId,
+			specId: h.specId,
+			kind: h.kind,
+			startedAt: h.startedAt
+		}))
+}
+
 /** Always in a `finally` — a run left registered is a leak and a stale cancel target. */
 export function finish(runId: string): void {
 	runs.delete(runId)
+	parkedGates.delete(runId)
 	try {
 		observer?.finished(runId)
 	} catch (e) {
@@ -406,6 +542,7 @@ export function _reset(): void {
 	for (const handle of runs.values())
 		stop(handle, "system:reset", "the run registry was reset")
 	runs.clear()
+	parkedGates.clear()
 }
 
 /**

@@ -160,12 +160,18 @@
 			),
 			interest.declareInterest<"plugins:uninstall">(
 				"plugins:uninstall",
-				() => {
+				(res) => {
 					if (!uninstalling) return
 					uninstalling = false
 					edits.forget()
 					settingsDraft = {}
-					notify.success({ title: "Plugin uninstalled" })
+					const kept = res.keptBooks ?? []
+					notify.success({
+						title: "Plugin uninstalled",
+						description: kept.length
+							? `${kept.length} provided ${kept.length === 1 ? "lorebook stayed because sessions play" : "lorebooks stayed because sessions play"} on ${kept.length === 1 ? "it" : "them"}: ${kept.join(", ")}.`
+							: undefined
+					})
 					void goto("/admin/plugins", { replaceState: true })
 				}
 			)
@@ -390,8 +396,8 @@
 		if (want.approve)
 			steps.push({
 				label: "Approve the ticked permissions",
-				run: () =>
-					awaitReply({
+				run: async () => {
+					const reply = await awaitReply({
 						socket,
 						event: "plugins:reviewPermissions",
 						replyKey: permissionsKey(),
@@ -401,6 +407,10 @@
 							r.pluginId === pluginId &&
 							!r.permissions.some((x) => x.pending)
 					})
+					// The approval is a one-shot request: once answered it is spent, so the saved page has nothing left to save.
+					consent.approve = false
+					return reply
+				}
 			})
 		if (storage && !sameFormValue(want.quotaMb, savedConsent.quotaMb)) {
 			const mb = want.quotaMb
@@ -625,6 +635,14 @@
 								{#if b.why}
 									<span class="text-surface-600-400 text-xs">
 										· {b.why}
+									</span>
+								{/if}
+								{#if b.removed}
+									<span
+										class="text-surface-600-400 text-xs"
+										data-testid="provided-removed"
+									>
+										· {b.removed}
 									</span>
 								{/if}
 								{#if draft}

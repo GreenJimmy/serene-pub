@@ -22,8 +22,9 @@
  * at boot and on every change, never stored — a row is data with an origin
  * (§11-1); whether it fits is a fact about this instance now.
  */
+import { STANDARD_GENRE_ID } from "$lib/shared/sessions/standardGenre"
 import { eq, inArray, or } from "drizzle-orm"
-import type { RegistrationDecl, SpecDocument } from "@serene-pub/sdk"
+import type { Finding, RegistrationDecl, RoutineGroupDecl, SpecDocument } from "@serene-pub/sdk"
 import * as schema from "$lib/server/db/schema"
 import { declOfRow, registers, type RegistrationRow } from "$lib/server/pipelines/registrations/rows"
 
@@ -74,6 +75,8 @@ export interface RefitReport {
 	broken: BrokenRegistration[]
 	/** Registrations that were broken and fit again. */
 	mended: string[]
+	/** What the routine groups of a genre say about its genre-scope registrations (never breaking one). */
+	groupFindings: Finding[]
 }
 
 /** The genre a row's registrations run in: its own for genre scope, its preset's or session's genre otherwise. */
@@ -100,7 +103,7 @@ async function genreOfRows(db: Db, rows: readonly RegistrationRow[]): Promise<Ma
 			if (g) out.set(r.id, g)
 		} else if (r.scopeKind === "session") {
 			const g = sessions.find((s) => s.id === r.sessionId)?.genreId
-			out.set(r.id, g ?? "core:genre/story")
+			out.set(r.id, g ?? STANDARD_GENRE_ID)
 		}
 	}
 	return out
@@ -116,8 +119,13 @@ async function genreOfRows(db: Db, rows: readonly RegistrationRow[]): Promise<Ma
  * returns what it found. Never throws: a check that cannot run leaves the old
  * verdicts and is logged.
  */
-export async function refitRegistrations(db: Db, names?: readonly string[]): Promise<RefitReport> {
-	const report: RefitReport = { checked: 0, broken: [], mended: [] }
+export async function refitRegistrations(
+	db: Db,
+	names?: readonly string[],
+	docs?: Map<string, SpecDocument | null>,
+	genreGroups?: ReadonlyMap<string, readonly RoutineGroupDecl[]>
+): Promise<RefitReport> {
+	const report: RefitReport = { checked: 0, broken: [], mended: [], groupFindings: [] }
 	try {
 		let slugs: string[] | null = null
 		let pkgs: string[] = []
@@ -169,7 +177,7 @@ export async function refitRegistrations(db: Db, names?: readonly string[]): Pro
 			"$lib/server/pipelines/registrations/door"
 		)
 		const decls = rows.map((r) => ({ row: r, decl: declOfRow(r) })).filter((x): x is { row: RegistrationRow; decl: RegistrationDecl } => !!x.decl)
-		const docs: Map<string, SpecDocument | null> = await publishedDocuments(db, pipelinesNamed(decls.map((d) => d.decl)))
+		const published: Map<string, SpecDocument | null> = await publishedDocuments(db, pipelinesNamed(decls.map((d) => d.decl)), docs)
 		// One door per genre, so each is judged against its registering genre's envoys.
 		const byGenre = new Map<string, Array<{ row: RegistrationRow; decl: RegistrationDecl }>>()
 		for (const x of decls) {
@@ -191,13 +199,31 @@ export async function refitRegistrations(db: Db, names?: readonly string[]): Pro
 			const verdict = await registrationDoor(
 				db,
 				list.map((x) => x.decl),
-				{ layer: `the registrations of '${genreId}'`, genreId, docs }
+				{ layer: `the registrations of '${genreId}'`, genreId, docs: published }
 			)
+			// Routine groups are judged against the genre's own registrations only; a preset's
+			// and a session's routine groups are judged where they are written.
+			const groups = genreGroups?.get(genreId)
+			if (groups?.length) {
+				const own = list.filter((x) => x.row.scopeKind === "genre").map((x) => x.decl)
+				const extra = await registrationDoor(db, own, {
+					layer: `the registrations of '${genreId}'`,
+					genreId,
+					docs: published,
+					groups
+				})
+				const known = new Set(verdict.findings.map((f) => `${f.law}\u0000${f.message}`))
+				for (const f of extra.findings) {
+					if (known.has(`${f.law}\u0000${f.message}`)) continue
+					console.warn(`[registrations] ${f.message} — ${f.fix}`)
+					report.groupFindings.push(f)
+				}
+			}
 			for (const [i, { row, decl }] of list.entries()) {
 				report.checked++
 				const id = idOf(row.scopeKind, row.scopeRef, decl.key)
 				// Not published: the resolver's stale path says it already.
-				const errors = docs.get(decl.pipeline)
+				const errors = published.get(decl.pipeline)
 					? (verdict.perDecl[i] ?? []).filter((f) => BREAKING_LAWS.has(f.law))
 					: []
 				if (errors.length) {

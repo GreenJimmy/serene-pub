@@ -180,15 +180,16 @@ Example dialogue:
 
 All of these may be empty, so wrap each in `{{#if …}}`. Use triple braces, `{{{…}}}`, for every one. A value written out by a variable layout prints the same in `{{characters}}` and `{{{characters}}}`, but other text in double braces is escaped (a quote becomes `&quot;`), so triple braces stay the habit.
 
-- **`currentDate`**: the date in the story, from the session's [story clock](./pipelines.md#the-story-clock) or its lorebook's present. Empty when the session reads no dated lorebook. The Default template places it last in the system block: the top of the prompt is the part a model's server can reuse from one turn to the next, and the date is the one value there that changes on its own.
+- **`currentDate`**: the date in the story (a date value, see [Dates in a layout](#dates-in-a-layout)), from the session's [story clock](./pipelines.md#the-story-clock) or its lorebook's present. Empty when the session reads no dated lorebook. With the lorebook's [timeline](./lorebook-time.md#a-lorebooks-timeline) off it is empty, and so are `storyCalendar` and every row's `date` and `dateDelta`, whatever clock or dated history the lorebook still stores. The Default template places it last in the system block: the top of the prompt is the part a model's server can reuse from one turn to the next, and the date is the one value there that changes on its own.
 - **`instructions`**: the step's prompt (see [Pipelines → Prompts](./pipelines.md#prompts)).
 - **`characters`**: a card for every seat in play, plus the speaker, trimmed by the session's **Character detail** setting where the genre has one (see [Character detail](./group-sessions.md#character-detail)). At **Name and description**, cards other than the speaker's leave out personality; at **Only whoever is speaking**, only the speaker's card is there.
 - **`personas`**: the cards of the people playing.
 - **`characterLore`**: the character lore chosen for this turn, as a list of entries, each with its title, the cast member it belongs to and its text. It holds only what the one speaking may know: their own private entries and those of characters a person plays. The narrator gets entries bound to nobody, or to cast members without a card. Character lore reaches the model **only because the template places `{{{characterLore}}}`**: nothing adds it to the cards, so a template that leaves it out sends no character lore at all.
 - **`scenario`**: the session's scenario.
-- **`worldLore`**: the world lore chosen for this turn, most relevant first.
-- **`history`**: summaries of earlier parts of the story, newest first, each headed by its date.
-- **`earlierScenes`** 🚧: the summaries of this session's finished scenes whose lines are no longer in the prompt, oldest first, each with its scene's name, under the heading _Earlier in the story:_. Empty until the conversation is long enough to be cut, and in a pipeline that doesn't read earlier scenes. See [Earlier in the story](#earlier-in-the-story).
+- **`worldLore`**: the world lore chosen for this turn, most relevant first. On a cast member's own turn it leaves out the entries that member does not know, unless the step's **Only what the speaker knows** is off (see [What a character does not know](./pipelines.md#what-a-character-does-not-know)).
+- **`history`** 🚧: a list of summaries of earlier parts of the story, newest first, each `{ date, dateDelta, content }`, printed by the shipped layout as one JSON object per row. Absent when there are none, and when the lorebook's timeline is off. With a story clock set, the date delta says how far each day is from the story's now. See [Dates in a layout](#dates-in-a-layout).
+- **`earlierScenes`** 🚧: the summaries of this session's finished scenes whose lines are no longer in the prompt, oldest first, each `{ name, summary, date, dateDelta }`, under the heading _Earlier in the story:_. Empty until the conversation is long enough to be cut, and in a pipeline that doesn't read earlier scenes. See [Earlier in the story](#earlier-in-the-story).
+- **`storyCalendar`** 🚧: how the lorebook's calendar runs (months, weekdays, leap rule, eras). Its `leap` also carries `furtherLevels` 🚧, every level after the first in order, each `{ every, addsLeapDay }`, for a custom layout. Absent for a free-form book. No shipped template places it; see [Dates in a layout](#dates-in-a-layout).
 - **`relationshipsPerspectives`** and **`relationshipsKnown`**: how the speaking character sees the others, and how they are seen in return (plus well-known figures marked **legendary**). Built fresh for whoever is speaking, whenever the speaker is bound in the session's lorebook (or, with none, its **Session notes**).
 - **`docsExcerpts`**: the Guide's documentation excerpts, only on the Guide's reply (see [Guide](./genres.md#guide)).
 - **`recalledLines`**: older lines of the conversation found again because they name what the scene names now, one per line (_Earlier (turn 12) — Mira: I hid the brass key under the chapel floor._). No shipped pipeline or template uses it yet; to use it, set Entity search's **Earlier messages found by name** above 0 and place `{{{recalledLines}}}` in your template.
@@ -226,7 +227,7 @@ A value with nothing in it renders nothing, heading included. Every value that h
 On a variable's page, **New layout** starts from the layout in use and **Duplicate** copies another (_‹name› (copy)_). The form asks for:
 
 - **Name**.
-- **Referenced as**: an **Owner slug** (prefilled with the last one you used) and a **Name to reference it by** (it follows the name until you edit it), shown together as `mypub/prose@1`. _Fixed once saved, so templates that name it keep working._
+- **Referenced as**: the pub's owner slug and a **Name to reference it by** (it follows the name until you edit it), shown together as `mypub/prose@1`. The form asks for the owner slug only while the pub has none (prefilled when your own items already use exactly one); once it is set, a line says so and links to **Admin › General**, where it is changed. _Fixed once saved, so templates that name it keep working._
 - **Language**: Handlebars or Liquid, fixed once made.
 - The source, in the template editor, with **Variables available here** showing that value's own fields and a live **Preview** against the example.
 - **Use it everywhere** (a new layout only, off by default): _Every template that writes {{{characters}}} without naming a variable layout uses this one: N pipelines, M templates._ Left off, the layout is only offered on the variable's page with **Use this**.
@@ -263,6 +264,43 @@ A layout the template names itself comes before all of these. If it names one th
 
 **Reading a shipped layout.** Each one is written one tag or one JSON key per line, indented the way the value nests. Two Handlebars rules keep that layout out of the prompt. A tag alone on its line (`{{#each …}}`, `{{/if}}`) leaves nothing behind, not even its line break. Where the prompt has no line breaks at all, such as the minified world lore and history, a `~` inside a tag swallows the whitespace beside it: `{{~#each x~}}` on both sides, `{{~else}}` before it. So a line that starts with `{{~` continues the one above, and the indentation is for you, not the model. A duplicate keeps the same shape, and the same rules apply to anything you write in it.
 
+**A layout is written for its variable's shape.** Each variable declares its shape (a list, an object, a date), and its layouts are written for that shape. 🚧 If a step hands down a value that doesn't fit (a flat string where the variable declares a list), the value is not written through the layout: the variable prints its plain default instead (its heading and fence included), or nothing when the plain default cannot render that value either, and the run's receipt names the variable and says which. Flattening a value in a step is strongly discouraged; a custom step that must do it should expect its variable's layouts to be bypassed.
+
+#### Dates in a layout
+
+🚧 A date reaches a layout as a **date value**, never as a flat string, and a layout decides how and where it is printed. The date value is `{ year: { number, name? }, month: { number, name? } | null, day: { number, name? } | null, time: { hour, minute } | null }`. A part the date doesn't carry is `null`. A `name` comes only from the lorebook's declared [calendar](./lorebook-time.md), and only when the date lands on it: `year.name` is the spelled year (`Year 412 AR`), `month.name` the month, `day.name` the weekday. A free-form book has no names.
+
+Next to a date, a row may carry a **date delta**: the row's date minus the session's current date, as numbers: `{ sign, year, month, day, time }`, with `sign` -1 (before the story's now), 0 or 1. Only the parts both dates carry are compared; a part that isn't compared is `null`, never 0. With a declared calendar the delta is exact, counting by month lengths and the leap day. In a free-form book, where a part would have to borrow from a coarser one, one is taken from the coarser part and every finer part is `null`, meaning _at least that much_: Year 7 month 11 to Year 8 month 2 is `-0y`; Year 7 month 3 day 20 to Year 7 month 5 day 5 is `-0y 1m`. The delta is `null` with no current date, with the Timeline off, when the present comes from the newest history entry (no clock set), and when the row has no date. The delta is arithmetic only and has no words; a layout prints it.
+
+Two helpers print them as plain text. Use the triple stash in Handlebars.
+
+- `formatDate` prints the calendar's spelling when the value carries names (`Moonday, 3 Thaw, Year 412 AR`, with a time as `, 22:30`), else `412-03-05`, `412-03`, or `Year 412` for a year alone (a time as ` 22:30`). A date the book's calendar cannot place (month 13 of twelve) prints as `Year 412, Mo. 13, Day 5` (a time as `, 22:30`), the same on every dated row and on the current date.
+- `formatDateDelta` prints the sign and the parts compactly: `-0y 2m 3d`, `+1y 0m 0d`, `0y 0m 0d`, `-0y 0m 2d 3h 15min`. Null parts are left out.
+
+Both print nothing for null or for a value that isn't a date. They are named apart from the fields because in Handlebars `{{date}}` inside a row would call a helper named `date`, and Liquid already has a `date` filter.
+
+In Handlebars, inside `{{~#each history~}}`:
+
+```
+{"date":{{{jsonValue (formatDate date) indent=0}}}{{#if dateDelta}},"dateDelta":"{{{formatDateDelta dateDelta}}}"{{/if}},"content":{{{jsonValue content indent=0}}}}
+```
+
+In Liquid, the same row:
+
+```
+{"date":{{ date | formatDate | jsonValue: indent: 0 }}{% if dateDelta %},"dateDelta":"{{ dateDelta | formatDateDelta }}"{% endif %},"content":{{ content | jsonValue: indent: 0 }}}
+```
+
+**Where dates are.** Three variables carry them, and no other does:
+
+- **`history`** is a **list** of `{ date, dateDelta, content }`, newest first, and absent when there is none. Two entries on one date are both kept.
+- **`earlierScenes`** rows are `{ name, summary, date, dateDelta }`. A scene's date is the story clock when it opened (day and time), and none when it opened with no clock.
+- **`currentDate`** is the date value itself.
+
+**What the shipped layouts print.** History prints a JSON list, newest first, one object per row: `{"date":"412-03-03","dateDelta":"-0y 0m 2d","content":"The wall fell."}`. The `dateDelta` is there only with a clock set, and two rows on one date are two objects. In a book with a declared calendar the date is spelled through it, `"date":"Moonday, 3 Thaw, Year 412 AR"`, the same spelling as the current date, and a name holding a quote or a backslash is escaped. Earlier scenes add the delta when there is one (`"dateDelta":"-0y 0m 3d"`) and don't print the date, since an automatic scene name already carries it. Current date is unchanged. The added words are layout text and don't count against the history budget. The distance has nothing to do with an entry's **Decay**: it never reads the rate, and the rate never reaches the prompt.
+
+**Telling the model how the calendar runs.** The `storyCalendar` variable (`core:var/story-calendar@1`) holds the lorebook's calendar: months with their lengths, weekdays, the leap rule and eras. The day's periods and seasons aren't included. It is absent for a free-form book. Its shipped layout, **Parts**, prints `Months: Thaw (30 days), …`, `Weekdays: …`, the leap line and `Eras: BR, counting down; AR from year 1`. The leap line says the whole rule, exceptions included. The real calendar's reads `Leap day: every 4 years, in month 2; not in years divisible by 100; again in years divisible by 400. The last of these that fits a year decides.` Each exception after the first rule adds `; not in years divisible by …` or `; again in years divisible by …`, and one closing sentence follows them. A one-level rule prints `Leap day: every 4 years, in month 2`. No shipped template prints it; add `{{{storyCalendar}}}` to a template to use it, so only a session whose template prints `storyCalendar` and whose calendar has exceptions sees a different prompt.
+
 ### The postHistory object
 
 The **post-history reminder** is a block of reminders placed near the end of the conversation, where a model many turns in pays most attention. It is the `postHistory` object, read from inside the message loop with `{{#with ../postHistory}}`:
@@ -270,8 +308,8 @@ The **post-history reminder** is a block of reminders placed near the end of the
 - **`targetIndex`**: which message the reminder goes before. Set by the prompt-building step's **Post-history depth**: **0**, the default, is the end — right after the newest message, just before the line the model continues; _N_ is _N_ messages earlier.
 - **`hasContent`**: true when there is something to remind and the trigger (below) allows it, so one check gates the whole block.
 - **`instructions`**: the prompt's **Post-history instructions**.
-- **`charInstructions`**: the speaking character's own **Post-History Instructions** (see [Characters](./characters.md)).
-- **`exampleDialogue`**: one of the speaking character's **Example Dialogues**, placed here rather than at the top because a model deep into a conversation benefits more from seeing them just before it writes. A character with several shows the same one on every turn of a session (each session and speaker gets its own pick), so the prompt does not change from turn to turn for no reason.
+- **`charInstructions`**: the speaking character's own **Post-history instructions** (see [Characters](./characters.md)).
+- **`exampleDialogue`**: one of the speaking character's **Example dialogues**, placed here rather than at the top because a model deep into a conversation benefits more from seeing them just before it writes. A character with several shows the same one on every turn of a session (each session and speaker gets its own pick), so the prompt does not change from turn to turn for no reason.
 
 **The trigger.** The step's **Post-history token trigger** holds the whole block back until the conversation is that long, since a reminder two messages after the instructions is noise. Reply pipelines ship with it at **3000** tokens, and so do the actions that write prose from the conversation (a side character's line, Story's **Look**, the Lair's **Trigger trap** and **Reveal**). **Narrate** and short structured calls (answering a form, Story's **Ask**, **Rest** and **Time passes**, the Lair's room drafting, the tool loop) use 0, so their reminder is always there: for them it carries the direction or the answer format, not a nudge back into character.
 
@@ -350,7 +388,7 @@ An entry's **Priority** (see [Lorebooks](./lorebooks.md)) adds a bonus. Entries 
 - The most recent messages are always included.
 - A **Pinned** entry is always included.
 - The relationship blocks and `postHistory` don't depend on what retrieval chose.
-- `{{{worldLore}}}` and `{{{characterLore}}}` are in order of relevance, not lorebook order, so the first entry can change from turn to turn. `{{{history}}}` is newest first, each headed by its date (`412-03-05`, `412-03`, or `Year 412`).
+- `{{{worldLore}}}` and `{{{characterLore}}}` are in order of relevance, not lorebook order, so the first entry can change from turn to turn. `{{{history}}}` is newest first, each row an object whose `date` is `412-03-05`, `412-03`, or `Year 412`. On a character's own turn a day it was in only some of the scenes of reads as the summaries of the scenes it was in, and a day it was in none of is left out (see [Only the scenes a character was in](./pipelines.md#only-the-scenes-a-character-was-in)).
 - When the model's context window is full, nothing more is added that turn. **Context Tokens** in the [sampling config](./connections.md#sampling-configs) sets the window.
 - When the conversation itself no longer fits, its oldest messages are left out: enough to free about a quarter of the budget at once, starting at a message kept for the next turns, so the start of the prompt stays the same until the conversation outgrows it again. The run inspector's **Prompt** tab says how many were left out.
 - How much of the conversation is read in the first place follows the context window too, not a count of messages: a reply reads about twice what the window could hold (up to 2,000 messages), so a long session never loses a message off its start on every turn just because it passed a fixed number. Steps that ask the model a question rather than continue the story (answering a form, Story's **Ask**, the Lair's room drafting) still read the newest **100**, set by the history read's **Limit** in [Admin › Pipelines](./pipelines.md).
@@ -359,11 +397,12 @@ An entry's **Priority** (see [Lorebooks](./lorebooks.md)) adds a bonus. Entries 
 
 🚧 When the oldest messages are left out, the summaries of the scenes they belonged to take their place, in the `{{{earlierScenes}}}` block (_Earlier in the story:_), which the Default template places after `{{{history}}}`.
 
-- **Which scenes.** Every finished scene on the main channel that has lost at least one of its lines from the prompt, has a saved summary (yours, or one **Summarize finished scenes** saved), and isn't compiled into a history entry yet. A scene that lost only its first lines is included too, so the model may read its last lines twice. A scene made by selecting messages counts from its first selected message. Oldest first, each with its name.
+- **Which scenes.** Every finished scene on the main channel that has lost at least one of its lines from the prompt, has a saved summary (yours, or one **Summarize finished scenes** saved), and isn't compiled into a history entry yet (with the timeline off, compiled ones count too). A scene that lost only its first lines is included too, so the model may read its last lines twice. A scene made by selecting messages counts from its first selected message. Oldest first, each with its name.
 - **Which summaries don't count.** One being written, one waiting for review, one that failed, one marked out of date, and one **Back** took back (it returns with **Forward**). The scenes around it still show.
-- **Its own share of the window.** The block may take **Share — earlier scenes** of the window (0.15 by default, on the **Earlier scenes** step). When the summaries don't fit, the oldest are left out first.
+- **Its own share of the window.** The block may take **Share — earlier scenes** of the window (0.15 by default, on the **Earlier scenes** step). When the summaries don't fit, the oldest are left out first. With no usable window size to measure against, the share can't be worked out and every scene that lost a line shows (up to the newest 200).
 - **Nothing else moves.** No message is left out because a summary exists. The cut that decides where the conversation starts counts the block, so the start of the prompt still stays the same from turn to turn.
-- **Once compiled**, a scene leaves this block and reaches the prompt as history does, when retrieval chooses its history entry.
+- **Once compiled**, a scene leaves this block and reaches the prompt as history does, when retrieval chooses its history entry. While the lorebook keeps no timeline there is no history in the prompt, so compiled scenes stay in this block, each with its own summary and no date (see [What you won't see](./lorebook-time.md#what-you-wont-see)).
+- **Whose scenes.** On a character's own turn, only the scenes whose cast lists that character; a turn that is no one character's shows them all (see [Only the scenes a character was in](./pipelines.md#only-the-scenes-a-character-was-in)).
 - **Who reads it.** Story's reply, **Narrate** and a side character's turn, and the Dungeon Crawler's Narrator. The Lair's turns don't (see [The Lair](./genre-lair.md)). In a pipeline that doesn't read earlier scenes the block is empty.
 - **Checking what happened.** The run inspector's **Prompt** tab names the scenes whose summaries were included and how many older ones were left out. To stop it, leave **Earlier in the story** out under [Prompt blocks](./pipelines.md#prompt-blocks).
 
@@ -457,6 +496,8 @@ A name the step might still receive from something that doesn't declare its valu
 
 The checks are careful not to cry wolf: loop items, names you `{% assign %}`, `@key`, `forloop.last` and built-in helpers and filters are never reported. Where a value's fields are known, a misspelled field is caught too, with the name you probably meant. Where they aren't known, nothing is guessed.
 
+🚧 **A layout is also checked against its variable's shape.** These only warn, never refuse; only a syntax error refuses. The layout editor and a save warn on: an unknown field; an object, list or date printed bare (it would print `[object Object]`); `each` over something that isn't a list; `@key` inside an `each` over a list (the mark of a layout written for the old keyed History); and `formatDate` or `formatDateDelta` given a field that isn't a date or a delta.
+
 ## Upgrading from 0.5
 
 0.6 does **not** carry 0.5's context templates across: after upgrading, every pipeline uses the shipped template. Any template you wrote is listed in the upgrade's notes (**Admin › History**, data upgrade), and its text is in the pre-upgrade backup in the data folder's `backups/`. Paste it into a new context template if you want it back, and open **Layouts in this template** above the field, press **All bare**, then **Apply**: a 0.5 template writes its own headings and fences, so the copy now names the bare [layouts](#variable-layouts-where-the-headings-and-fences-come-from) itself. If it uses `narrativeGraph` or `speakerRelationships`, replace them with `relationshipsPerspectives` and `relationshipsKnown`: the old names no longer render anything.
@@ -464,3 +505,5 @@ The checks are careful not to cry wolf: loop items, names you `{% assign %}`, `@
 Your prompt text _is_ carried: each 0.5 prompt, narrator, summarizer and graph-build config becomes a prompt of the step it fed, picked where you had picked it (see [Pipelines → Upgrading from 0.5](./pipelines.md#upgrading-from-05)). Everything else the upgrade does is in [Upgrading from 0.5](./upgrading-from-0.5.md).
 
 **Layout picks made before layouts moved.** The upgrade folds each per-step pick in without changing any prompt: where every step agreed, it became the pub's layout; where every step a preset runs agreed, that preset's. Any other pick whose removal would change a prompt is kept and shown on its step as _Characters uses JSON here (set before layouts moved)._ with **Remove this pick**. What applies then is the next in the order above, which may be the session's preset's layout rather than the pub's. A pick made on another step, such as the one that builds the character cards, names that step: _Characters uses JSON (set on Build template context before layouts moved)._ When one variable has picks at more than one level, each line says whose it is: _Characters uses the genre's JSON here…_, _Characters uses the Small models preset's Prose here…_ When the step's template is the pub's own copy, **Move into the template** rewrites it to name those layouts itself and clears the picks, with the prompt unchanged. These leftover picks go away at 0.7.
+
+**Layouts written on an earlier 0.6 pre-release.** 🚧 History is now a list, and dates are date values (see [Dates in a layout](#dates-in-a-layout)). A custom History layout written for the keyed record (`{{#each history}}` with `@key`, or `relativeDate`) is not converted: it prints wrong (positions instead of dates) and its page warns. Rewrite it with `date`, `dateDelta` and `content`, or use the shipped layout. A custom current-date layout reading `currentDate.year` or `currentDate.label` prints wrong the same way; use `currentDate.year.number` or `{{{formatDate currentDate}}}`. Custom Earlier scenes layouts keep working, since fields were only added.

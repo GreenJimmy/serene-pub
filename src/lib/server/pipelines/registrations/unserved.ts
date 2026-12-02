@@ -153,14 +153,18 @@ export interface UnservedVerdict {
  * absent for one that is served (or whose document is not published: the
  * resolver's stale path says that already).
  */
-export async function unservedPipelines(db: Db, pipelines: readonly string[]): Promise<Map<string, UnservedVerdict>> {
+export async function unservedPipelines(
+	db: Db,
+	pipelines: readonly string[],
+	docs?: Map<string, SpecDocument | null>
+): Promise<Map<string, UnservedVerdict>> {
 	const out = new Map<string, UnservedVerdict>()
 	const names = [...new Set(pipelines)]
 	if (!names.length) return out
 	const { publishedDocuments } = await import("$lib/server/pipelines/registrations/door")
-	let docs: Map<string, SpecDocument | null>
+	let published: Map<string, SpecDocument | null>
 	try {
-		docs = await publishedDocuments(db, names)
+		published = await publishedDocuments(db, names, docs)
 	} catch (err) {
 		// Never the reason a routine or an action is judged unavailable.
 		console.warn("[registrations] could not read the documents to judge what they need:", err)
@@ -168,7 +172,7 @@ export async function unservedPipelines(db: Db, pipelines: readonly string[]): P
 	}
 	const have = await servedTransforms(db)
 	for (const name of names) {
-		const doc = docs.get(name)
+		const doc = published.get(name)
 		if (!doc) continue
 		const missing = requiredTransformsOf(doc as never).filter((t) => !have.has(t))
 		// The baseline alone disables nothing (see the module note).
@@ -187,13 +191,13 @@ export interface PresetRecommendations {
 	needs: string[]
 	/** What would make it better — its actions and its Off routines ("would improve"). */
 	betterWith: string[]
-	/** The ones of either list no model is set for on this pub. */
+	/** The NEEDED ones no model is set for on this pub; a missing "better with" model is never listed. */
 	unserved: string[]
 	/** "Needs: a text model · Better with: an image model" — the start card's line. */
 	words: string
 	/**
 	 * The unserved ones, named: "Until an administrator sets a speech model,
-	 * what needs one here is unavailable." Empty when everything is served.
+	 * what needs one here is unavailable." Empty when everything needed is served.
 	 * It names the model so a pub with Images filled is not told "some of it"
 	 * is missing over speech alone (seen 2026-11-08).
 	 */
@@ -221,7 +225,10 @@ export function recommendationsOf(
 	const n = sortT(needs)
 	const b = sortT(better)
 	const words = [n.length ? `Needs: ${nouns(n)}` : "", b.length ? `Better with: ${nouns(b)}` : ""].filter(Boolean).join(" · ")
-	const unserved = [...n, ...b].filter((t) => !have.has(t))
+	// Only what the preset NEEDS is warned about. A model that would merely
+	// make it better is said once, in `words`: a pub with one text model
+	// plays every preset, and is not told it lacks something.
+	const unserved = n.filter((t) => !have.has(t))
 	const unservedNouns = [...new Set(unserved.map(transformNoun))]
 	const list =
 		unservedNouns.length <= 1

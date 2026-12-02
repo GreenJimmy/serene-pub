@@ -48,7 +48,7 @@
 	import LayoutBackdrop from "./LayoutBackdrop.svelte"
 	import ZoneColumn, { type CellAt } from "./ZoneColumn.svelte"
 	import ZoneSwitch from "./ZoneSwitch.svelte"
-	import { sessionZones } from "./sessionZones.svelte"
+	import { sessionZones, zoneSwitchLabels } from "./sessionZones.svelte"
 	import { backingShown, widgetBoxStyle } from "./panelBacking"
 	import { conversationKindOf } from "./conversationTarget"
 	import { CONVERSATION_MOUNTS } from "./conversationMounts"
@@ -69,6 +69,8 @@
 		manager: SurfaceManager
 		sessionId: number | null
 		session?: unknown
+		/** False while the session's book keeps no timeline: the conversation draws no story date. */
+		storyDates?: boolean
 		/**
 		 * The session's action venues — the one source, threaded to EVERY
 		 * widget mount here (the conversation's own host, every `Panel`) so
@@ -93,6 +95,7 @@
 		manager,
 		sessionId,
 		session,
+		storyDates = true,
 		actions,
 		actionDispatch,
 		onFrameAction
@@ -143,7 +146,8 @@
 		sessionZones.publish({
 			switchOn: model.switchOn,
 			available: model.availableZones,
-			opening: model.openingZone
+			opening: model.openingZone,
+			labels: zoneSwitchLabels(model.zones, (id) => flow.widgetLabel(id))
 		})
 	)
 
@@ -214,6 +218,7 @@
 				props={{ widgetId: id, title: r.title }}
 				settings={r.settings}
 				reads={mount.reads}
+				{storyDates}
 				{placement}
 				source={manager}
 				{actions}
@@ -238,6 +243,7 @@
 				{manager}
 				{sessionId}
 				{session}
+				{storyDates}
 				{placement}
 				chrome="zone"
 				hideHeader={bare || p.role === "primary"}

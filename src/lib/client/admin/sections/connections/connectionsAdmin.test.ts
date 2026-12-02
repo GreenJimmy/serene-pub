@@ -2,6 +2,9 @@ import { describe, expect, it } from "vitest"
 import {
 	connectionDeletion,
 	defaultsHeldBy,
+	llmLaneUsedBy,
+	llmLaneWidthParse,
+	LLM_LANE_WIDTH_REFUSAL,
 	managerFlagsReleased,
 	modalityWord
 } from "./connectionsAdmin"
@@ -78,6 +81,34 @@ describe("managerFlagsReleased", () => {
 			"systemSettings:updateKoboldCppManagerEnabled"
 		])
 	})
+	it("turns audio.cpp off with the last audiocpp_managed row", () => {
+		const audio = {
+			id: 6,
+			name: "audio.cpp",
+			type: "audiocpp_managed",
+			models: []
+		}
+		const audio2 = { ...audio, id: 7 }
+		expect(managerFlagsReleased([6], [...rows, audio])).toEqual([
+			"audiocpp:updateSettings"
+		])
+		expect(managerFlagsReleased([6], [...rows, audio, audio2])).toEqual([])
+		expect(managerFlagsReleased([6, 7], [...rows, audio, audio2])).toEqual([
+			"audiocpp:updateSettings"
+		])
+	})
+	it("counts the managed image row as part of the KoboldCPP install", () => {
+		const image = {
+			id: 8,
+			name: "KoboldCPP image",
+			type: "koboldcpp_managed_image",
+			models: []
+		}
+		expect(managerFlagsReleased([1], [...rows, image])).toEqual([])
+		expect(managerFlagsReleased([1, 8], [...rows, image])).toEqual([
+			"systemSettings:updateKoboldCppManagerEnabled"
+		])
+	})
 	it("leaves both alone for an ordinary connection", () => {
 		expect(managerFlagsReleased([2], rows)).toEqual([])
 	})
@@ -90,5 +121,38 @@ describe("modalityWord", () => {
 		expect(modalityWord("tts")).toBe("Speech")
 		expect(modalityWord("asr")).toBe("Transcription")
 		expect(modalityWord(null)).toBe("—")
+	})
+})
+
+describe("llmLaneWidthParse", () => {
+	it("reads empty and null as back to the default", () => {
+		expect(llmLaneWidthParse("")).toEqual({ ok: true, width: null })
+		expect(llmLaneWidthParse("  ")).toEqual({ ok: true, width: null })
+		expect(llmLaneWidthParse(null)).toEqual({ ok: true, width: null })
+	})
+	it("accepts whole numbers from 1 to 16, as numbers or text", () => {
+		expect(llmLaneWidthParse(1)).toEqual({ ok: true, width: 1 })
+		expect(llmLaneWidthParse("16")).toEqual({ ok: true, width: 16 })
+		expect(llmLaneWidthParse(4)).toEqual({ ok: true, width: 4 })
+	})
+	it("refuses everything else with one sentence", () => {
+		for (const v of [0, 17, 2.5, -1, "abc", "1.5", "0", "17", NaN]) {
+			expect(llmLaneWidthParse(v)).toEqual({
+				ok: false,
+				refusal: LLM_LANE_WIDTH_REFUSAL
+			})
+		}
+	})
+})
+
+describe("llmLaneUsedBy", () => {
+	it("joins the names, or says no connection uses the address", () => {
+		expect(
+			llmLaneUsedBy([
+				{ id: 1, name: "Desk" },
+				{ id: 2, name: "Laptop" }
+			])
+		).toBe("Desk, Laptop")
+		expect(llmLaneUsedBy([])).toBe("No connection uses this address now.")
 	})
 })

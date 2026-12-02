@@ -20,6 +20,7 @@ import { desc, eq } from "drizzle-orm"
 import * as schema from "$lib/server/db/schema"
 import type { TestDb } from "$lib/server/utils/testDb"
 import { sessionEvents } from "@serene-pub/sdk"
+import { ADMINISTRATOR_SUGGESTION } from "$lib/server/utils/administratorSuggestion"
 
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 })
 
@@ -352,6 +353,74 @@ describe("a person's message, saved through the pipeline", () => {
 		expect(await userRows(sessionId)).toHaveLength(before)
 	})
 
+	it("a line sent from a chosen seat: the second of two card-less seats, a carded seat, and the by-card send all land", async () => {
+		const { WRITE_AS_REFUSALS } = await import("$lib/server/sessions/seatName")
+		const sessionId = await makeSession("by-seat")
+		const [first, second] = await db
+			.insert(schema.sessionPersonas)
+			.values([
+				{ sessionId, userId, seatName: "Ash", position: 0 },
+				{ sessionId, userId, seatName: "Birch", position: 1 }
+			])
+			.returning()
+		const [carded] = await db
+			.insert(schema.sessionPersonas)
+			.values({ sessionId, userId, personaId, position: 2 })
+			.returning()
+
+		const asSecond = await send(userId, {
+			sessionId,
+			seatRef: `player-seat:${second!.id}`,
+			content: "As Birch."
+		})
+		expect(asSecond.refused).toBeUndefined()
+		expect(asSecond.accepted).toBe(true)
+		expect((asSecond.sessionMessage.metadata as any)?.speaker).toBe(
+			`player-seat:${second!.id}`
+		)
+		expect(first!.id).not.toBe(second!.id)
+		await settle()
+
+		const asCarded = await send(userId, {
+			sessionId,
+			seatRef: `player-seat:${carded!.id}`,
+			content: "As Bram, by seat."
+		})
+		expect(asCarded.refused).toBeUndefined()
+		expect(asCarded.sessionMessage.personaId).toBe(personaId)
+		await settle()
+
+		const byCard = await send(userId, {
+			sessionId,
+			personaId,
+			content: "As Bram, by card."
+		})
+		expect(byCard.refused).toBeUndefined()
+		expect(byCard.sessionMessage.personaId).toBe(personaId)
+		await settle()
+
+		// The host holds the same rule: a seat of another person is refused,
+		// with the door bypassed, and nothing is written.
+		const [others] = await db
+			.insert(schema.sessionPersonas)
+			.values({ sessionId, userId: otherUserId, seatName: "Cedar", position: 3 })
+			.returning()
+		const before = (await userRows(sessionId)).length
+		const { offerMessage } = await import("$lib/server/sessions/offerMessage")
+		const offered = await offerMessage(db as never, {
+			sessionId,
+			userId,
+			speaker: `player-seat:${others!.id}`,
+			channel: "main",
+			text: "As Cedar?",
+			trayItemIds: [],
+			replyTo: null
+		})
+		expect("refused" in offered).toBe(true)
+		expect(JSON.stringify(offered)).toContain(WRITE_AS_REFUSALS.notYours)
+		expect(await userRows(sessionId)).toHaveLength(before)
+	})
+
 	it("a genre's own save wins — and when it refuses, the person reads the sentence and nothing is written", async () => {
 		const { compile, spec } = await import("@serene-pub/sdk")
 		const C = await import("@serene-pub/contracts")
@@ -426,6 +495,65 @@ describe("a person's message, saved through the pipeline", () => {
 				(c) => (c.payload as any).cause?.kind === "user"
 			)
 		).toHaveLength(0)
+	})
+
+	it("a save refused by wiring: an administrator reads the reason, anyone else the plain sentence and the suggestion", async () => {
+		const { compile, spec } = await import("@serene-pub/sdk")
+		const C = await import("@serene-pub/contracts")
+		const { storyGenre } = await import("@serene-pub/core-catalog")
+		const { saveDocument } = await import("$lib/server/pipelines/boot/store")
+		// A person's message is never narration: the host's refusal names the
+		// step, and nothing marks it for people.
+		const doc = compile(
+			spec("test:spec/chat-wiring-save", { version: "1.0.0" })
+				.inlet("input", C.messageOffered.v1(), {
+					genre: storyGenre,
+					event: sessionEvents.messageOffered
+				})
+				.outlet("save", ($: any) =>
+					C.createMessage.v1({
+						text: $.input.text,
+						channel: $.input.channel,
+						role: "user",
+						narration: true
+					})
+				)
+				.build()
+		)
+		await saveDocument(db as never, doc as never, { name: "Wiring save", publish: true })
+		const base = await chatPreset()
+		const [preset] = await db
+			.insert(schema.sessionPresets)
+			.values({
+				name: "Wiring",
+				genreId: "core:genre/story",
+				bindings: {
+					...(base.bindings as object),
+					[sessionEvents.messageOffered]: { spec: "test:spec/chat-wiring-save" }
+				}
+			} as any)
+			.returning()
+		const { writeLegacyPresetChanges } = await import("$lib/server/pipelines/registrations/presetRows")
+		await writeLegacyPresetChanges(
+			db as any,
+			{ id: preset.id, genreId: "core:genre/story" },
+			{ bindings: { [sessionEvents.messageOffered]: { spec: "test:spec/chat-wiring-save" } } } as any
+		)
+		const sessionId = await makeSession("wiring", preset.id)
+		const { sessionMessagesSendPersonaMessageHandler } = await import("$lib/server/sockets/sessions")
+		const sendAs = async (isAdmin: boolean) =>
+			(await sessionMessagesSendPersonaMessageHandler.handler(
+				{ user: { id: userId, isAdmin }, io: {} } as any,
+				{ sessionId, personaId: null, content: "Keep me." } as any,
+				emit
+			)) as any
+		const member = await sendAs(false)
+		expect(member.accepted).toBeUndefined()
+		expect(member.refused).toBe(`Your message could not be saved. Your text was kept. ${ADMINISTRATOR_SUGGESTION}`)
+		const admin = await sendAs(true)
+		expect(admin.refused).toMatch(/narration/)
+		expect(admin.refused).not.toContain(ADMINISTRATOR_SUGGESTION)
+		expect(await userRows(sessionId)).toHaveLength(0)
 	})
 
 	it("a save that never answers is stopped and refused — or, if its row landed after all, accepted", async () => {

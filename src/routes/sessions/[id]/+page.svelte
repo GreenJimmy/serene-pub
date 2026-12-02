@@ -54,7 +54,7 @@
 		provideSessionPageInbox
 	} from "$lib/client/components/sessionPage/sessionPageInbox.svelte"
 	import AppletLoading from "$lib/client/components/AppletLoading.svelte"
-	import { createSessionPageData } from "$lib/client/components/sessionPage/sessionPageData.svelte"
+	import { coalescedRead, createSessionPageData } from "$lib/client/components/sessionPage/sessionPageData.svelte"
 	import {
 		headerCastKeyOf,
 		participantForRefIn,
@@ -80,6 +80,7 @@
 	import { createScenesFlow } from "$lib/client/components/sessionPage/scenesFlow.svelte"
 	import { createSessionLayoutData } from "$lib/client/components/sessionPage/sessionLayoutData.svelte"
 	import { createPageAsks } from "$lib/client/components/sessionPage/pageAsks"
+	import { sessionPageTitle } from "$lib/client/components/sessionPage/sessionPageTitle"
 	import { createSceneCuesFlow } from "$lib/client/components/sessionPage/sceneCuesFlow.svelte"
 	import SessionHostViews from "$lib/client/components/sessionPage/SessionHostViews.svelte"
 	import PromptDetailsModal from "$lib/client/components/sessionPage/PromptDetailsModal.svelte"
@@ -92,6 +93,7 @@
 	import * as Icons from "@lucide/svelte"
 	import { sessionViewMount } from "$lib/shared/plugins/sessionViewMount"
 	import PluginFrame from "$lib/client/components/frames/PluginFrame.svelte"
+	import { withoutStoryStamp } from "$lib/client/components/host/remoteMessages.svelte"
 	import { sessionViewHanded } from "$lib/client/components/frames/sessionViewHanded"
 	import TurnPicker from "$lib/client/components/sessionPage/TurnPicker.svelte"
 	import ProcessSceneModal from "$lib/client/components/modals/ProcessSceneModal.svelte"
@@ -131,6 +133,8 @@
 
 	// Get session id from route params
 	let sessionId: number = $derived.by(() => Number(page.params.id))
+	// An address that is not a session number is a session that is not there.
+	const notFound = $derived(data.sessionNotFound || !Number.isFinite(sessionId))
 	// 🚧 M2d: the applet loading screen's flags for a session-mounted applet frame. They reset when the frame's
 	// document changes (a new `src` reloads it and it says `ready` again); a session switch on the same document
 	// keeps the booted frame, as before, so the screen does not come back over it.
@@ -308,14 +312,15 @@
 	 * (`data.generating`). Kept as a STRING, so the header moves only
 	 * when a press's state does, never per streamed chunk.
 	 */
-	const rewindPress = rewindPresses(socket, () => sessionId)
+	const rewindPress = rewindPresses(socket, () => sessionId, () => data.composerChannel)
 	const headerRewindKey: string = $derived.by(() => {
 		const strip = rewindStripState({
 			rewind: data.rewind,
 			isOwner:
 				sessionUserId !== null && sessionUserId === userCtx.user?.id,
 			generating: data.generating,
-			story: true
+			story: true,
+			waitFor: data.rerunWaitsFor
 		})
 		const retakeAction = actions.extraActionOn("retake")
 		const retakeChip = retakeAction ? actions.extraChip(retakeAction) : null
@@ -325,7 +330,8 @@
 			listedReason: retakeChip?.disabled
 				? (retakeChip.reason ?? null)
 				: null,
-			rewind: data.rewind
+			rewind: data.rewind,
+			waitFor: data.rerunWaitsFor
 		})
 		return strip.shown
 			? JSON.stringify({
@@ -333,6 +339,7 @@
 					forward: strip.forward,
 					ahead: strip.ahead,
 					aheadText: strip.aheadText,
+					step: strip.step,
 					regenerate
 				})
 			: ""
@@ -434,7 +441,8 @@
 		draft: () => newMessage,
 		setNewMessage: (content) => (newMessage = content),
 		restoreDraft: (content) => writeDraft(content),
-		userId: () => userCtx.user?.id ?? null
+		userId: () => userCtx.user?.id ?? null,
+		isAdmin: () => !!userCtx.user?.isAdmin
 	})
 	const scenes = createScenesFlow({
 		...base,
@@ -442,6 +450,13 @@
 		data,
 		sceneSummarizesCtx,
 		sessionSummarizesCtx
+	})
+	// A missing session asks for nothing whose refusal would toast: the
+	// scenes are read once the session has loaded, a switch included.
+	$effect(() => {
+		const id = loadedSessionId
+		if (id == null) return
+		untrack(() => scenes.refreshScenes())
 	})
 	const layout = createSessionLayoutData({
 		...base,
@@ -463,20 +478,34 @@
 		const id = loadedSessionId
 		void sessionLorebookId
 		if (id == null) return
-		untrack(() => {
-			asks.readStoryClock({ sessionId: id })
-				.then((r) => data.setStoryCalendar(id, r?.calendar ?? null))
+		const reread = coalescedRead(() =>
+			asks
+				.readStoryClock({ sessionId: id })
+				.then((r) => {
+					data.setStoryCalendar(id, r?.calendar ?? null)
+					data.setStoryTimeline(id, r?.timeline)
+				})
 				.catch(() => {})
+		)
+		untrack(reread)
+		// 🚧 The book's timeline switch flipped (or the story moved): read again.
+		return inbox.on("state:changed", (msg) => {
+			if (msg.sessionId === id) reread()
 		})
 	})
 	// 🚧 Live scenes, lane D: the session's scene cues and scene settings,
 	// and the asks Chronicle and the cue chip make about them.
-	const sceneCues = createSceneCuesFlow(base)
+	// The cues are read once the session has loaded (a non-finite id asks nothing).
+	const sceneCues = createSceneCuesFlow({
+		...base,
+		sessionId: () => loadedSessionId ?? NaN
+	})
 
 	// The session state's ledger, projected for core's conversation (C0b):
 	// the page holds the store, the widget draws what it is told.
 	const stateStore = sessionState()
-	$effect(() => openSessionState(sessionId ?? null))
+	// The state is opened once the session has loaded, never for a missing one.
+	$effect(() => openSessionState(loadedSessionId))
 	// ⏳ Scene image pins: this browser's old pins, given once to the Scene
 	// Portraits that drew them, then cleared (`sessionPage/scenePins.svelte.ts`, W6).
 	const scenePins = new ScenePins(() => sessionId, undefined, {
@@ -592,6 +621,8 @@
 		})
 	)
 	setContext(SESSION_DOSSIER_KEY, envelope.dossier)
+	/** The channels a placed Turn line draws next-up for, handed up by the layout. */
+	let turnLineChannels = $state<readonly string[]>([])
 	setContext(SESSION_STATE_KEY, envelope.state)
 	setContext(SESSION_CHARACTERS_KEY, envelope.characters)
 
@@ -635,6 +666,10 @@
 		characters: () => envelope.characters.current,
 		characterForRef: (ref) => data.characterForRef(ref),
 		isAdmin: () => !!userCtx.user?.isAdmin,
+		isSessionOwner: () =>
+			session != null && session.userId === userCtx.user?.id,
+		// A summary the turn line lists: its Stop goes to `activity:cancel`.
+		isSummary: (id) => data.summaryRuns.some((r) => r.id === id),
 		panelsCtx: () => panelsCtx,
 		viewerId: () => userCtx.user?.id ?? null,
 		// The Author's note widget's Scenario field (PLAN-session-layout-simplify
@@ -711,6 +746,9 @@
 		mergeScene: asks.mergeScene,
 		sceneList: () => scenes.sceneList,
 		ownBookId: () => sessionOwnBookId,
+		sessionBookId: () => sceneBookId,
+		summarizingIntoNotes: () =>
+			sessionLorebookId == null && sessionOwnBookId != null,
 		ungraphedScenes: () => scenes.ungraphedSceneCount,
 		openExtendGraph: () => scenes.openExtendGraph(),
 		noteStoryClock: (own) => data.setStoryClock(own),
@@ -726,6 +764,7 @@
 		channels: () => data.sessionChannels,
 		setChannel: (channel) => (data.composerChannel = channel),
 		switchPersona: (personaId) => data.switchPersona(personaId),
+		writeAs: (seatRef) => data.writeAs(seatRef),
 		send: (trayItemIds) => composer.handleSend(trayItemIds),
 		composerTray: () => composer.composerTray,
 		fireTurn: (channel) => turns.handleContinueWithNextCharacter(channel),
@@ -841,10 +880,10 @@
 			socket.emit("sessions:view", { sessionId })
 			socket.emit("sessions:panelLayout:get", { sessionId })
 			socket.emit("sessions:genreOf", { sessionId })
-			// Asked once per session open, a switch included: the scenes, and the
-			// action list (R-15) — the buttons are rows — whose shape gates what
-			// the view renders at all (19 §2).
-			scenes.refreshScenes()
+			// Asked once per session open, a switch included: the action list
+			// (R-15) — the buttons are rows — whose shape gates what the view
+			// renders at all (19 §2). The scenes are read once the session has
+			// loaded (the effect after `scenes`).
 			socket.emit("sessions:actions", { sessionId })
 		}
 	})
@@ -894,23 +933,20 @@
 </script>
 
 <svelte:head>
-	<title>
-		Serene Pub - {data.sessionNotFound
-			? "Not Found"
-			: (session?.name ?? "Loading...")}
-	</title>
+	<title>{sessionPageTitle(notFound, session)}</title>
 	<meta name="description" content="Serene Pub" />
 </svelte:head>
 
-{#if data.sessionNotFound}
+{#if notFound}
 	<div
-		class="flex h-full flex-col items-center justify-center gap-4 opacity-60"
+		class="flex h-full flex-col items-center justify-center gap-4"
 	>
-		<Icons.MessageSquareOff size={48} />
-		<p class="text-lg font-semibold">Session not found</p>
-		<p class="text-sm">
+		<Icons.MessageSquareOff size={48} class="opacity-60" />
+		<p class="text-lg font-semibold opacity-60">Session not found</p>
+		<p class="text-sm opacity-60">
 			This session may have been deleted or you don't have access to it.
 		</p>
+		<a href="/sessions" class="btn preset-tonal">Go to Sessions</a>
 	</div>
 {:else}
 	<div class="relative flex h-full flex-col">
@@ -928,7 +964,9 @@
 					session={loadedSessionId !== null
 						? { id: loadedSessionId, name: sessionName }
 						: undefined}
-					messages={session?.sessionMessages ?? []}
+					messages={data.storyTimeline
+						? (session?.sessionMessages ?? [])
+						: (session?.sessionMessages ?? []).map(withoutStoryStamp)}
 					actions={actions.actionVenues}
 					actionDispatch={press.actionDispatch}
 					onAction={press.handleFrameAction}
@@ -958,6 +996,7 @@
 				manager={surfaceManager}
 				{sessionId}
 				{session}
+				storyDates={data.storyTimeline}
 				conversationDossier={envelope.dossier.current}
 				viewerId={userCtx.user?.id ?? null}
 				annex={envelope.annex.current}
@@ -981,6 +1020,7 @@
 				onLayoutSettings={layout.persistLayoutSettings}
 				actions={actions.actionVenues}
 				actionDispatch={press.actionDispatch}
+				bind:turnLineChannels
 				onFrameAction={press.handleFrameAction}
 			/>
 		{/if}
@@ -991,6 +1031,8 @@
 		{data}
 		{actions}
 		{turns}
+		{turnLineChannels}
+		waitingFor={envelope.dossier.current ? (envelope.dossier.current.turn.waitingFor ?? []) : null}
 		{composer}
 		{scenes}
 		{press}
@@ -1051,6 +1093,7 @@
 		ownBookId={sessionOwnBookId}
 		branchId={sessionLorebookBranchId}
 		storyClock={sessionStoryClock}
+		timeline={data.storyTimeline}
 		selectedMessageIds={[...scenes.selectedMessageIds]}
 		initialLoreType={scenes.summarizeLoreType}
 		onSaved={() => {

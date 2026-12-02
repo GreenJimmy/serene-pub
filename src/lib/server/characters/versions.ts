@@ -18,11 +18,31 @@
  * transaction: the caller owns it, and inside `db.transaction(async (tx) => …)`
  * only `tx` may be used.
  */
-import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm"
+import {
+	and,
+	desc,
+	eq,
+	inArray,
+	isNotNull,
+	isNull,
+	ne,
+	or,
+	sql
+} from "drizzle-orm"
 import * as schema from "$lib/server/db/schema"
 import type { NodeState, NodeVisibility } from "$lib/server/db/schema"
 import { rawRows } from "$lib/server/db/rawRows"
+import {
+	moveVersionRedlines,
+	recordVersionRedline,
+	type RedlineAuthor,
+	type RedlineCause
+} from "$lib/server/lorebooks/redlines"
 import { splitExampleDialogues } from "$lib/server/lorebooks/retold"
+import {
+	castMemberLockedAgainstRuns,
+	RUN_LOCK_SENTENCES
+} from "$lib/shared/lorebooks/runLocks"
 import {
 	CHARACTER_PROFILE_FIELDS,
 	creatorNotesOf,
@@ -46,10 +66,20 @@ import {
 	MAIN_LINE,
 	rowPassesSessionCut,
 	rowReadsOnLine,
-	versionInForce
+	versionInForce,
+	type LineBranch
 } from "$lib/shared/lorebooks/lineReading"
+import { bookTimelineSql } from "$lib/server/lorebooks/timeline"
 import { ownNameValue } from "$lib/shared/lorebooks/memberIdentity"
 import { compareDates, type StoryDate } from "$lib/shared/lorebooks/storyDate"
+import {
+	MEMORY_COLUMN_KEYS,
+	castMemoryColumns,
+	castMemoryOf,
+	castMemoryRefusal,
+	memoryOffDeletedLine,
+	type CastMemory
+} from "$lib/shared/lorebooks/castMemory"
 import type { LiftNoteV1 } from "./versionsLift"
 
 type VersionRow = typeof schema.characterVersions.$inferSelect
@@ -391,6 +421,131 @@ export async function nextWriteOrder(tx: Db): Promise<number> {
 	return (await drawIds(tx, 1))[0]
 }
 
+// ── Memory columns ────────────────────────────────────────────────────────
+
+/**
+ * The cast versions whose Memory (*Remembers as of*) is on one of `lineIds`,
+ * in one statement. Versions written ON that line are left out (they go with
+ * it), and `character` is the one character a member and its overlay in a
+ * session's notes stand for (`coalesce(overlay_of, id)`). The line is keyed on
+ * the Memory's line column alone, so a session's overlay row naming a line of
+ * the attached lorebook is found too.
+ */
+export async function memoryRowsOnLines(h: Db, lineIds: number[]) {
+	if (!lineIds.length) return []
+	const V = schema.characterVersions
+	const B = schema.lorebookBindings
+	return h
+		.select({
+			id: V.id,
+			character: sql<number>`coalesce(${B.overlayOf}, ${B.id})`.as(
+				"character"
+			),
+			retiredOrder: V.retiredOrder,
+			remembersAsOfBranchId: V.remembersAsOfBranchId,
+			remembersAsOfYear: V.remembersAsOfYear,
+			remembersAsOfMonth: V.remembersAsOfMonth,
+			remembersAsOfDay: V.remembersAsOfDay,
+			nothingBeforeYear: V.nothingBeforeYear,
+			nothingBeforeMonth: V.nothingBeforeMonth,
+			nothingBeforeDay: V.nothingBeforeDay
+		})
+		.from(V)
+		.innerJoin(B, eq(B.id, V.castMemberId))
+		.where(
+			and(
+				inArray(V.remembersAsOfBranchId, lineIds),
+				isNotNull(V.remembersAsOfYear),
+				or(isNull(V.branchId), ne(V.branchId, V.remembersAsOfBranchId))
+			)
+		)
+}
+
+/** Whether any version line (retired or not) in the books a session's cast is read from carries a Memory: one statement, a superset answer ("may exist"). */
+export async function castMemoryHeldFor(
+	db: Db,
+	sessionId: number
+): Promise<boolean> {
+	const res = await db.execute(sql`
+		select exists (
+			select 1 from character_versions v
+			where (v.remembers_as_of_year is not null or v.nothing_before_year is not null)
+			and v.lorebook_id in (
+				select s.lorebook_id from sessions s where s.id = ${sessionId}
+				union
+				select l.id from lorebooks l where l.session_id = ${sessionId}
+				union
+				select l.id from lorebooks l
+				where l.session_id in (
+					select (e.value->>'sessionId')::int
+					from sessions s2,
+						jsonb_array_elements(coalesce(s2.branch_ancestry, '[]'::jsonb)) as e(value)
+					where s2.id = ${sessionId}
+				)
+			)
+		) as held
+	`)
+	return rawRows<{ held: unknown }>(res)[0]?.held === true
+}
+
+/** How many characters the person sees named: distinct `character` among rows not retired. */
+export function memoryCharactersOf(
+	rows: readonly { character: number; retiredOrder: number | null }[]
+): number {
+	return new Set(
+		rows.filter((r) => r.retiredOrder == null).map((r) => Number(r.character))
+	).size
+}
+
+/**
+ * A line is being deleted: every version whose Memory names it moves to
+ * `movedTo` (`memoryOffDeletedLine`). The move is a repair of a reference to a
+ * line that is going away, so it applies to every version that names the
+ * line, retired or not, and writes no edit history. Returns the rows it moved.
+ */
+export async function moveMemoriesOffLine(
+	tx: Db,
+	deleted: LineBranch,
+	movedTo: number | null
+) {
+	const moved = []
+	for (const row of await memoryRowsOnLines(tx, [deleted.id])) {
+		const off = memoryOffDeletedLine(castMemoryOf(row), deleted, movedTo)
+		if (!off) continue
+		await tx
+			.update(schema.characterVersions)
+			.set(castMemoryColumns(off.memory))
+			.where(eq(schema.characterVersions.id, row.id))
+		moved.push(row)
+	}
+	return moved
+}
+
+/**
+ * Merge undo: the logged base's Memory goes back onto the recreated base of
+ * `castMemberId` (its base version, not retired). A repair that puts a logged
+ * Memory back; it writes no edit history.
+ */
+export async function restoreBaseMemory(
+	tx: Db,
+	castMemberId: number,
+	memory: Record<(typeof MEMORY_COLUMN_KEYS)[number], number | null>
+) {
+	await tx
+		.update(schema.characterVersions)
+		.set(memory)
+		.where(
+			and(
+				eq(schema.characterVersions.castMemberId, castMemberId),
+				isNull(schema.characterVersions.branchId),
+				isNull(schema.characterVersions.year),
+				isNull(schema.characterVersions.personalPosition),
+				isNull(schema.characterVersions.sourceSessionId),
+				isNull(schema.characterVersions.retiredOrder)
+			)
+		)
+}
+
 // ── Card versions ─────────────────────────────────────────────────────────
 
 async function currentCardVersion(
@@ -528,6 +683,14 @@ export async function newCardVersion(
 	return version
 }
 
+/** Who made a version edit and why; a write given none records nothing. */
+export type VersionRedline = { by: RedlineAuthor; cause: RedlineCause }
+
+const definedKeys = (changes: object): string[] =>
+	Object.entries(changes)
+		.filter(([, v]) => v !== undefined)
+		.map(([k]) => k)
+
 /**
  * Writes `changes` in place on a **card** version — any version of a card, not
  * only the current one (owner: "Card editing → any version, with a picker
@@ -542,7 +705,7 @@ export async function updateCardVersion(
 	tx: Db,
 	versionId: number,
 	changes: Partial<CharacterProfileV1>,
-	opts?: { label?: string | null }
+	opts?: { label?: string | null; redline?: VersionRedline }
 ): Promise<VersionRow> {
 	const [row] = await tx
 		.select()
@@ -566,6 +729,13 @@ export async function updateCardVersion(
 		.set(set)
 		.where(eq(schema.characterVersions.id, versionId))
 		.returning()
+	if (opts?.redline)
+		await recordVersionRedline(tx, {
+			before: row,
+			after: updated,
+			named: definedKeys(changes),
+			...opts.redline
+		})
 	const current = await currentCardVersion(tx, row.cardId)
 	if (current?.id === versionId)
 		await writeCardCopies(tx, row.cardId, profileOf(updated))
@@ -1173,7 +1343,7 @@ export async function reparentCastVersions(
 	return changed
 }
 
-/** The book's present on main: its story clock, else the newest dated history entry; null when it has neither. */
+/** The book's present on main: its story clock, else the newest dated history entry; null when it has neither, or no timeline. */
 export async function bookPresentOf(
 	tx: Db,
 	lorebookId: number
@@ -1185,15 +1355,18 @@ export async function bookPresentOf(
 		.select({
 			storyClockYear: schema.lorebooks.storyClockYear,
 			storyClockMonth: schema.lorebooks.storyClockMonth,
-			storyClockDay: schema.lorebooks.storyClockDay
+			storyClockDay: schema.lorebooks.storyClockDay,
+			timelineEnabled: bookTimelineSql()
 		})
 		.from(schema.lorebooks)
 		.where(eq(schema.lorebooks.id, lorebookId))
+	// A book with no timeline has no present.
+	if (book && !book.timelineEnabled) return null
 	const clock = momentOf(book)
 	if (clock) {
 		const dating = await writeDatingAt(
 			tx,
-			await readingOf(tx, lorebookId, { moment: clock })
+			await readingOf(tx, lorebookId, { moment: clock, timelineEnabled: true })
 		)
 		return {
 			date: clock,
@@ -1415,7 +1588,7 @@ function applyChanges(
 	}
 }
 
-/** A complete copy of `source` with `applied`, for the target `castMemberId` in `lorebookId`, to be placed at `place`. */
+/** A complete copy of `source` with `applied`, for the target `castMemberId` in `lorebookId`, to be placed at `place`. The copy carries `source`'s Memory; `place` never overrides it. */
 function copyOf(
 	source: VersionRow,
 	applied: Applied,
@@ -1447,6 +1620,7 @@ function copyOf(
 		follows: applied.follows,
 		nodeState: applied.nodeState,
 		nodeVisibility: applied.nodeVisibility,
+		...castMemoryColumns(castMemoryOf(source)),
 		...place
 	}
 }
@@ -1456,7 +1630,8 @@ async function updateInPlace(
 	tx: Db,
 	row: VersionRow,
 	changes: CastVersionChanges,
-	applied: Applied
+	applied: Applied,
+	redline?: VersionRedline
 ): Promise<VersionRow> {
 	checkFollows({
 		follows: applied.follows,
@@ -1479,6 +1654,13 @@ async function updateInPlace(
 		.set(set)
 		.where(eq(schema.characterVersions.id, row.id))
 		.returning()
+	if (redline)
+		await recordVersionRedline(tx, {
+			before: row,
+			after: updated,
+			named: definedKeys(changes),
+			...redline
+		})
 	return updated
 }
 
@@ -1663,8 +1845,16 @@ export async function writeCastVersion(
 		/** `user:<id>` · `run:<id>` · `script:<id>` · `plugin:<id>`. */
 		writtenBy: string
 		note?: string | null
+		/** Who and why, for the edit history of a version changed in place; absent records nothing. */
+		redline?: VersionRedline
 		/** A story write (a session's). */
-		session?: { id: number; messageId?: number | null; ownAnchor?: boolean }
+		session?: {
+			id: number
+			messageId?: number | null
+			ownAnchor?: boolean
+			/** The person who hears a refusal to date the session's first line; absent reads as someone else. */
+			saidTo?: number | null
+		}
 		/** An author's write with no session: where on the member's line it lands. */
 		at?: {
 			branchId: number | null
@@ -1770,7 +1960,8 @@ async function authorWrite(
 				tx,
 				same,
 				input.changes,
-				applyChanges(same, input.changes, member)
+				applyChanges(same, input.changes, member),
+				input.redline
 			),
 			coalesced: true
 		}
@@ -1825,6 +2016,14 @@ async function authorWrite(
 	return { version, coalesced: false }
 }
 
+/** 🚧 A run's story write to a locked cast member; the caller turns it into a note, never a halt. */
+export class CastMemberLockRefusal extends Error {
+	constructor(sentence: string) {
+		super(sentence)
+		this.name = "CastMemberLockRefusal"
+	}
+}
+
 const NO_ANCHOR =
 	"A session's change to a cast member needs the turn it belongs to, and this one names none; an author's change uses a place on the member's line instead."
 
@@ -1841,6 +2040,15 @@ async function storyWrite(
 
 	if (session.messageId === null) throw new Error(NO_ANCHOR)
 	const member = await memberOf(tx, input.member)
+	if (
+		castMemberLockedAgainstRuns(member) &&
+		/^(run|session|script):/.test(input.writtenBy)
+	)
+		throw new CastMemberLockRefusal(
+			RUN_LOCK_SENTENCES.castMember(
+				member.name ? `'${member.name}'` : `cast member ${member.id}`
+			)
+		)
 	const [row] = await tx
 		.select({
 			name: schema.sessions.name,
@@ -1862,7 +2070,8 @@ async function storyWrite(
 	)
 	let direct: boolean
 	if (row.lorebookId != null && member.lorebookId === row.lorebookId)
-		direct = (await loreWriteTargetFor(tx, S)).route === "book"
+		direct =
+			(await loreWriteTargetFor(tx, S, { saidTo: session.saidTo })).route === "book"
 	else direct = (await ownBookOf(tx, S))?.id === member.lorebookId
 	let target: MemberRow = member
 	if (!direct) {
@@ -1900,8 +2109,9 @@ async function storyWrite(
 	// reads its own notes alone on a line: then it lands on that line, dated
 	// the same way.
 	const inAttached = target.lorebookId === row.lorebookId
-	const { sessionReadingOf, writeDatingAt, momentOf } = await import(
-		"$lib/server/state/reading"
+	const { sessionReadingOf } = await import("$lib/server/state/reading")
+	const { loreWriteDateOf, undatedLoreWriteRefusal } = await import(
+		"$lib/server/state/storyTime"
 	)
 	const attachedReading =
 		row.lorebookId != null ? await sessionReadingOf(tx, S) : null
@@ -1913,9 +2123,10 @@ async function storyWrite(
 		ownLineReading.branchId != null &&
 		target.lorebookId === ownLineReading.lorebookId
 	const reading = onOwnLine ? ownLineReading : attachedReading
-	const dating = reading ? await writeDatingAt(tx, reading) : null
-	const date = reading ? reading.moment : momentOf(row)
-	const when: StoryDate | null = date ?? dating?.date ?? null
+	const written = await loreWriteDateOf(tx, S)
+	const when: StoryDate | null = written.kind === "dated" ? written.date : null
+	const refusal = await undatedLoreWriteRefusal(tx, S, when)
+	if (refusal) throw new Error(refusal)
 	const branchId =
 		inAttached || onOwnLine ? (reading?.branchId ?? null) : null
 
@@ -1972,7 +2183,8 @@ async function storyWrite(
 					tx,
 					source,
 					input.changes,
-					applied
+					applied,
+					input.redline
 				),
 				coalesced: true
 			}
@@ -1991,9 +2203,8 @@ async function storyWrite(
 				year: when?.year ?? null,
 				month: when?.month ?? null,
 				day: when?.day ?? null,
-				historyEntryId: inAttached
-					? (dating?.historyEntryId ?? null)
-					: null,
+				historyEntryId:
+					inAttached && written.kind === "dated" ? written.hangsOn : null,
 				atHour: hour,
 				atMinute: minute,
 				// ★CV-15: a story write keeps the life point of the version it copies.
@@ -2065,10 +2276,11 @@ async function castVersionOf(tx: Db, versionId: number): Promise<VersionRow> {
 export async function updateCastVersion(
 	tx: Db,
 	versionId: number,
-	edit: Parameters<typeof editCastVersion>[2]
+	edit: Parameters<typeof editCastVersion>[2],
+	opts?: { redline?: VersionRedline }
 ): Promise<VersionRow> {
 	const before = await castVersionOf(tx, versionId)
-	const updated = await editCastVersion(tx, versionId, edit)
+	const updated = await editCastVersion(tx, versionId, edit, opts?.redline)
 	if (
 		(before.branchId == null || updated.branchId == null) &&
 		(edit.place || touchesName(edit.changes))
@@ -2088,7 +2300,10 @@ async function editCastVersion(
 			historyEntryId?: number | null
 			personalPosition: number | null
 		}
-	}
+		/** A key left out stays; `null` clears that value. */
+		memory?: Partial<CastMemory>
+	},
+	redline?: VersionRedline
 ): Promise<VersionRow> {
 	const row = await castVersionOf(tx, versionId)
 	if (row.retiredOrder != null)
@@ -2110,7 +2325,19 @@ async function editCastVersion(
 		)
 			? edit.place
 			: null
-	if (!changes && !place) throw new Error(NO_EDIT)
+	const heldMemory = castMemoryColumns(castMemoryOf(row))
+	const mergedMemory: CastMemory | null = edit.memory
+		? { ...castMemoryOf(row), ...edit.memory }
+		: null
+	const memoryColumns = mergedMemory ? castMemoryColumns(mergedMemory) : null
+	const memoryEdited =
+		!!memoryColumns &&
+		MEMORY_COLUMN_KEYS.some((key) => memoryColumns[key] !== heldMemory[key])
+	if (!changes && !place && !memoryEdited) throw new Error(NO_EDIT)
+	if (memoryEdited) {
+		const refusal = castMemoryRefusal(mergedMemory!)
+		if (refusal) throw new Error(refusal)
+	}
 
 	if (place) {
 		if (isBaseVersion(row)) throw new Error(BASE_MOVE)
@@ -2182,34 +2409,50 @@ async function editCastVersion(
 		const [copy] = await insertRows(
 			tx,
 			[
-				copyOf(row, applied, member.id, row.lorebookId!, {
-					branchId: row.branchId,
-					year: row.year,
-					month: row.month,
-					day: row.day,
-					historyEntryId: row.historyEntryId,
-					atHour: row.atHour,
-					atMinute: row.atMinute,
-					personalPosition: row.personalPosition,
-					sourceSessionId: row.sourceSessionId,
-					sourceMessageId: row.sourceMessageId,
-					validFromMessageId: row.validFromMessageId,
-					writtenBy: row.writtenBy,
-					note: row.note,
-					...placeColumns
-				})
+				{
+					...copyOf(row, applied, member.id, row.lorebookId!, {
+						branchId: row.branchId,
+						year: row.year,
+						month: row.month,
+						day: row.day,
+						historyEntryId: row.historyEntryId,
+						atHour: row.atHour,
+						atMinute: row.atMinute,
+						personalPosition: row.personalPosition,
+						sourceSessionId: row.sourceSessionId,
+						sourceMessageId: row.sourceMessageId,
+						validFromMessageId: row.validFromMessageId,
+						writtenBy: row.writtenBy,
+						note: row.note,
+						...placeColumns
+					}),
+					...(memoryEdited ? memoryColumns : {})
+				}
 			],
 			false
 		)
+		// The copy carries the history of the version it replaces.
+		await moveVersionRedlines(tx, row.id, copy.id)
+		if (redline && changes)
+			await recordVersionRedline(tx, {
+				before: row,
+				after: copy,
+				named: definedKeys(changes),
+				...redline
+			})
 		return copy
 	}
 
 	let updated = row
-	if (changes) updated = await updateInPlace(tx, row, changes, applied)
-	if (placeColumns)
+	if (changes)
+		updated = await updateInPlace(tx, row, changes, applied, redline)
+	if (placeColumns || memoryEdited)
 		[updated] = await tx
 			.update(V)
-			.set(placeColumns)
+			.set({
+				...placeColumns,
+				...(memoryEdited ? memoryColumns : {})
+			})
 			.where(eq(V.id, row.id))
 			.returning()
 	return updated

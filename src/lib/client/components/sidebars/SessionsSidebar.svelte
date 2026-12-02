@@ -49,7 +49,10 @@
 	import type { StatusText } from "@serene-pub/sdk"
 	import { genreNamesFor } from "$lib/client/sessions/appletRows"
 	import { seatCardsAsShown } from "$lib/client/components/sessionPage/projections/characters"
-	import { sessionMatchesSearch } from "./sessionSearch"
+	import {
+		sessionMatchesSearch,
+		sessionSeatsCharacter
+	} from "./sessionSearch"
 
 	interface Props {
 		onclose?: () => Promise<boolean> | undefined
@@ -113,8 +116,14 @@
 	// Measures the view's own box, not the window: the same view is 400px in
 	// the dock and ~1376px full page, and both must land in the right shape.
 	const vm = new ViewModeTracker()
-	/** Rows or cards (notes 36), remembered per browser like Characters'. */
-	const listMode = createViewMode("serene-pub:viewMode:sessionsSidebar")
+	/**
+	 * Rows in the 400px dock, cards at Half and Focus, as Characters; a stored
+	 * pick wins at every width.
+	 */
+	const listMode = createViewMode(
+		"serene-pub:viewMode:sessionsSidebar",
+		() => (panelsCtx?.viewWidth === "dock" ? "list" : "cards")
+	)
 
 	/**
 	 * The one pick in force, on top of whatever the filter box says — made
@@ -290,6 +299,9 @@
 		// 🚧 A line-bound run (speaking a line) shows on its line only — and
 		// its end frame must not clear a reply's status here.
 		if (msg.lineBound) return
+		// A routine run's start and end frames are the turn line's, never the
+		// row status (its end frame must not clear a reply's status).
+		if (msg.routine) return
 		runStatuses.set(msg.sessionId, msg.status)
 	}
 	/** The row's status: the push's word where one arrived, else the list's. */
@@ -654,10 +666,9 @@
 
 		// If searching by character ID, filter sessions that include that character
 		if (searchByCharacterId) {
+			const characterId = searchByCharacterId
 			filtered = filtered.filter((session) =>
-				session.sessionCharacters?.some(
-					(cc) => cc.character?.id === searchByCharacterId
-				)
+				sessionSeatsCharacter(session, characterId)
 			)
 		}
 

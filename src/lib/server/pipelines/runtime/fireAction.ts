@@ -558,7 +558,7 @@ export async function fireAction(
 		// Answered once (W7): the row says who already did.
 		if (block.answered)
 			return refused(
-				`That question was already answered by ${await answererName(db, block.answered, req.sessionId)}.`
+				`That question was already answered by ${(await answererName(db, block.answered.by, req.sessionId)) ?? block.answered.by}.`
 			)
 		// Overtaken (U5f): the channel head has moved past the form's. The
 		// head is read here, at the door, from the one definition
@@ -966,6 +966,12 @@ export async function fireAction(
 		if (fault) return refused(`'${chosen.name}' ${fault}`)
 		const step = req.clockStep as { by: number; unit: string }
 		clockStep = { by: step.by, unit: step.unit }
+		// A person's own press on a story with no date is refused in words; a
+		// pipeline's skipped move keeps its ledger line (`onRefusal: 'skip'`).
+		const { clockMoveProblem } = await import("$lib/server/state/clockProposal")
+		const { UNDATED_MOVE_SENTENCE } = await import("$lib/server/state/storyTime")
+		if ((await clockMoveProblem(db, req.sessionId, step.by, step.unit as never)) === UNDATED_MOVE_SENTENCE)
+			return refused(UNDATED_MOVE_SENTENCE)
 	}
 
 	/**
@@ -1051,6 +1057,12 @@ export async function fireAction(
 	 */
 	const { isSpeakRun } = await import("$lib/server/speech/onMessageSettled")
 	const lineBound = isSpeakRun(specId)
+	const venueChannels = new Set(
+		(chosen.venues ?? []).map((v: { channel?: string }) => v.channel ?? null)
+	)
+	const runChannel =
+		subjectChannel ??
+		(venueChannels.size === 1 ? ([...venueChannels][0] ?? undefined) : undefined)
 	const handle = runRegistry.start({
 		runId,
 		userId: req.actor.userId,
@@ -1059,7 +1071,10 @@ export async function fireAction(
 		kind: req.kind ?? (lineBound ? "maintenance" : "action"),
 		// 🚧 What a declared boundary trigger's `actionKey` reads (★9).
 		action: actionId,
-		...(lineBound ? { lineBound: true as const } : {})
+		// The action's shown name, for the sentence a held button says.
+		...(typeof chosen.name === "string" && chosen.name.trim() ? { name: chosen.name.trim() } : {}),
+		...(lineBound ? { lineBound: true as const } : {}),
+		...(runChannel ? { aboutChannel: runChannel } : {})
 	})
 	// A parent's stop is this run's stop: the fact crosses in the shape this
 	// boundary speaks — a stop on the child's own handle.
@@ -1070,12 +1085,6 @@ export async function fireAction(
 		return { kind: "stopped", by: "system:parent-stopped", reason: PARENT_STOPPED, runId, specId }
 	}
 	req.parentSignal?.addEventListener("abort", onParentAbort, { once: true })
-	const venueChannels = new Set(
-		(chosen.venues ?? []).map((v: { channel?: string }) => v.channel ?? null)
-	)
-	const runChannel =
-		subjectChannel ??
-		(venueChannels.size === 1 ? ([...venueChannels][0] ?? undefined) : undefined)
 	req.onStarted?.({
 		runId,
 		specId,
@@ -1359,21 +1368,22 @@ async function announceAnswered(db: Db, io: SessionIo, messageId: number): Promi
 }
 
 /**
- * Who answered, for the refusal's sentence: a character's name, an envoy's
- * slug, a user's name — never a bare reference where a person reads it.
+ * Who a participant ref names, for a sentence a person reads: a character's
+ * name, an envoy's slug, a user's name; `null` when nothing names it, so the
+ * caller never shows a bare reference to a person.
  */
-async function answererName(
+export async function answererName(
 	db: Db,
-	answered: FormAnswered,
+	by: string,
 	sessionId: number
-): Promise<string> {
+): Promise<string | null> {
 	// 🚧 A `seated-member:` ref (S2) is the SDK's parse to refuse: answer it as its card.
 	// ⏳ (S4) With the switch on the door answers null for a card form no member
 	// stands behind (a member-less character seat): the card names itself.
 	const byCard =
-		(await storedSeatRef(db, sessionId, answered.by)) ??
-		(memberFormOn() && parseSeatRef(answered.by)?.form === "character" ? answered.by : null)
-	if (byCard === null) return answered.by
+		(await storedSeatRef(db, sessionId, by)) ??
+		(memberFormOn() && parseSeatRef(by)?.form === "character" ? by : null)
+	if (byCard === null) return null
 	const ref = parseParticipantRef(byCard)
 	// ⏳ (S4) A member-form ref names its card through its seat.
 	const seatCard = ref.kind === "character" ? null : await cardOfSeatRef(db, sessionId, byCard)
@@ -1382,7 +1392,7 @@ async function answererName(
 		if (id !== null) {
 			// The name the member is shown under, read through the seat holding the card.
 			const filled = (await cardsNowAsSeatsRead(db, sessionId, [id])).get(id)
-			if (filled) return memberShownName(undefined, filled, "")
+			if (filled) return memberShownName(undefined, filled, "") || null
 		}
 	} else if (ref.kind === "user") {
 		const id = participantRowId(ref.id)
@@ -1395,7 +1405,7 @@ async function answererName(
 			if (u) return u.displayName?.trim() || u.username
 		}
 	} else if (ref.kind === "envoy") return ref.slug
-	return answered.by
+	return null
 }
 
 /** 🚧 Does this session's genre opt into AI form answers (`shape.forms.modelAnswers`)? Off in core (P1). */

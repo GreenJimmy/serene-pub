@@ -53,13 +53,16 @@
 	 * 100-turn walk #26: Honour mode, How strict and the Rules options lived
 	 * behind Sessions → ⋮ → Edit → Settings, and nobody found them). The
 	 * Sessions view opens on this session's edit form, at its Settings tab
-	 * — the one place they are kept.
+	 * — the one place they are kept. A guest has no settings to open: the
+	 * same entry reads **Participants** and opens the form on that view
+	 * (the only one a guest has; owner ruling G1, 2026-11-16).
 	 */
+	const isOwner = $derived(openSessionCtx?.isOwner === true)
 	function openSessionSettings() {
 		const id = openSessionCtx?.sessionId
 		if (!panelsCtx || id == null) return
 		panelsCtx.digest.sessionId = id
-		panelsCtx.digest.sessionTab = "settings"
+		panelsCtx.digest.sessionTab = isOwner ? "settings" : "participants"
 		panelsCtx.openPanel({ key: "sessions", toggle: false })
 	}
 
@@ -105,19 +108,22 @@
 	 */
 	const rewind = $derived(openSessionCtx?.rewind ?? null)
 	const rewindId = $props.id()
+	/** What one press takes, in this session's genre: Story a message, the Lair and the Dungeon Crawler a turn. */
+	const backLabel = $derived(rewind?.step === "message" ? "Back one message" : "Back one turn")
+	const forwardLabel = $derived(rewind?.step === "message" ? "Forward one message" : "Forward one turn")
 	const backTitle = $derived(
 		rewind?.back.reason
-			? `Back one turn — ${rewind.back.reason}`
+			? `${backLabel} — ${rewind.back.reason}`
 			: rewind?.back.takes
 				? `Back: ${rewind.back.takes}`
-				: "Back one turn"
+				: backLabel
 	)
 	const forwardTitle = $derived(
 		rewind?.forward.reason
-			? `Forward one turn — ${rewind.forward.reason}`
+			? `${forwardLabel} — ${rewind.forward.reason}`
 			: rewind?.aheadText
-				? `Forward one turn (${rewind.aheadText})`
-				: "Forward one turn"
+				? `${forwardLabel} (${rewind.aheadText})`
+				: forwardLabel
 	)
 	const regenerateTitle = $derived(
 		rewind?.regenerate?.reason
@@ -135,14 +141,14 @@
 	 */
 	const phoneMenu = $derived<RowMenuEntries>([
 		rewind && {
-			label: "Back one turn",
+			label: backLabel,
 			icon: Icons.Undo2,
 			disabled: rewind.back.disabled,
 			title: backTitle,
 			onSelect: () => rewind.goBack()
 		},
 		rewind && {
-			label: "Forward one turn",
+			label: forwardLabel,
 			icon: Icons.Redo2,
 			disabled: rewind.forward.disabled,
 			title: forwardTitle,
@@ -158,8 +164,8 @@
 		rewind && { separator: true },
 		openSessionCtx?.sessionId != null &&
 			!!panelsCtx && {
-				label: "Session settings",
-				icon: Icons.Settings,
+				label: isOwner ? "Session settings" : "Participants",
+				icon: isOwner ? Icons.Settings : Icons.UsersRound,
 				onSelect: openSessionSettings
 			},
 		{
@@ -225,9 +231,10 @@
 
 				{#if cast.length}
 					<ul class="sp-head-cast" aria-label="Cast">
-						{#each cast as member (member.key)}
+						{#each cast as member, i (member.key)}
 							<li
 								class="sp-head-face"
+								style="z-index: {CAST_SHOWN - i}"
 								data-persona={member.isPersona ? "" : undefined}
 							>
 								<!-- The app's one avatar (STYLE-GUIDE §6.4): xs, round —
@@ -291,7 +298,7 @@
 						<button
 							type="button"
 							class="btn-icon hover:preset-tonal focus-visible:preset-tonal text-foreground aria-disabled:text-surface-500 size-11 shrink-0 aria-disabled:cursor-default [&>svg]:size-5"
-							aria-label="Back one turn"
+							aria-label={backLabel}
 							title={backTitle}
 							aria-disabled={rewind.back.disabled}
 							aria-describedby={rewind.back.reason ||
@@ -318,7 +325,7 @@
 						<button
 							type="button"
 							class="btn-icon hover:preset-tonal focus-visible:preset-tonal text-foreground aria-disabled:text-surface-500 size-11 shrink-0 aria-disabled:cursor-default [&>svg]:size-5"
-							aria-label="Forward one turn"
+							aria-label={forwardLabel}
 							title={forwardTitle}
 							aria-disabled={rewind.forward.disabled}
 							aria-describedby={rewind.forward.reason ||
@@ -374,18 +381,23 @@
 				</div>
 
 				<!-- 🚧 The session's settings, at every width (2026-10-18):
-				     the Sessions view's edit form on its Settings tab. -->
+				     the Sessions view's edit form on its Settings tab; a guest's
+				     reads Participants and opens that view (G1). -->
 				{#if openSessionCtx?.sessionId != null && panelsCtx}
 					<button
 						type="button"
 						class="sp-head-wide sp-head-quiet btn hover:preset-tonal focus-visible:preset-tonal text-foreground sp-head-labelled flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 px-0 [&>svg]:size-5"
-						aria-label="Session settings"
-						title="Session settings"
+						aria-label={isOwner ? "Session settings" : "Participants"}
+						title={isOwner ? "Session settings" : "Participants"}
 						onclick={openSessionSettings}
 					>
-						<Icons.Settings aria-hidden="true" />
+						{#if isOwner}
+							<Icons.Settings aria-hidden="true" />
+						{:else}
+							<Icons.UsersRound aria-hidden="true" />
+						{/if}
 						<span class="sp-head-label text-sm font-medium">
-							Settings
+							{isOwner ? "Settings" : "Participants"}
 						</span>
 					</button>
 				{/if}
@@ -576,10 +588,13 @@
 		display: flex;
 		flex: none;
 	}
-	/* Each face after the first overlaps by 40% of its width, as
-	   `AvatarStack` does. */
+	/* Each face after the first overlaps by a quarter of its 24px width, and
+	   earlier faces stand on top (the inline z-index), as `AvatarStack` does.
+	   The initial is 11px (`text-meta`), about 7px wide and centred, so it
+	   starts ~8.5px into the face; 6px of overlap plus the 2px ring covers 8px,
+	   so the next face's initial is clear and the face on top is whole. */
 	.sp-head-face + .sp-head-face {
-		margin-inline-start: -10px;
+		margin-inline-start: -6px;
 	}
 
 	/* Who the rotation has queued up. */

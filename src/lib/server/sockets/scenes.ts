@@ -21,12 +21,6 @@ import {
 	writeSceneCast
 } from "$lib/server/utils/sceneCast"
 import {
-	buildSceneCastList,
-	reconcileParticipantsAndMentioned,
-	reconcileSuggestedNames,
-	resolveCharacterRefs
-} from "$lib/server/utils/summarizer/availableSceneCast"
-import {
 	resolveCapabilityTarget,
 	TEXT_CAPABILITY
 } from "$lib/server/connections/capabilityTarget"
@@ -38,6 +32,7 @@ import { LORE_WRITES_OFF } from "$lib/shared/lorebooks/loreWriteMode"
 import { withSessionGenerationLock } from "$lib/server/utils/sessionGenerationLock"
 import { checkSessionAccess } from "$lib/server/utils/sessionAccess"
 import { loreSourceIdsOf } from "$lib/server/pipelines/runtime/loreSources"
+import { haltExplanationFor } from "$lib/server/pipelines/runtime/haltExplanation"
 import { resolveOrCreateBinding } from "$lib/server/utils/characterBindingSync"
 import {
 	compareDates,
@@ -59,7 +54,14 @@ import {
 } from "$lib/server/state/reading"
 import { onLineSql } from "$lib/server/state/lineSql"
 import { lockBookCalendar } from "$lib/server/state/storyTime"
-import { ensureSessionLine } from "$lib/server/lorebooks/sessionLine"
+import { ensureSessionLine, sessionLineRefusal } from "$lib/server/lorebooks/sessionLine"
+import { bookShownName } from "$lib/server/lorebooks/notesShown"
+import { withoutSceneText } from "$lib/server/scenes/sceneListShape"
+import { TIMELINE_OFF_SENTENCES, timelineOfBook } from "$lib/server/lorebooks/timeline"
+import {
+	summarizerOffSentence,
+	summaryRegistrationStateOf
+} from "$lib/server/pipelines/registrations/summaryRegistration"
 import {
 	sceneDay,
 	unfiledScenesByEntry
@@ -74,6 +76,10 @@ import {
 	assertReadableBook,
 	findOwnedBook
 } from "$lib/server/utils/ownedBook"
+import {
+	RUN_LOCK_SENTENCES,
+	sceneLockedAgainstRuns
+} from "$lib/shared/lorebooks/runLocks"
 
 /**
  * Every downstream consumer (graphBuilder.ts, lorebookExportMapper.ts,
@@ -86,8 +92,8 @@ import {
  * These arrays hold **lorebookBindings ids**, not character ids. This scoped
  * by `b.characterId` until now, which is pre-merge semantics the column
  * outgrew — every producer feeding it emits binding ids
- * (scenes:process/sessions:summarize via resolveCharacterRefs' castEntries[].id
- * and resolveOrCreateBinding; the graph build via its seed map). Filtering
+ * (scenes:process via resolveOrCreateBinding; the graph build via its seed
+ * map). Filtering
  * binding ids through a characterId lookup silently dropped any id that
  * didn't coincidentally equal some bound character's id — and an unbound
  * background/NPC binding, whose characterId is NULL, could never match at
@@ -216,10 +222,13 @@ const SCENE_REPLY_COLUMNS = { embedding: false, embeddingModel: false } as const
  * by `emitToUser`, where the handler's own reply would surface it as an error
  * event.
  */
-async function buildSceneList(
+async function buildSceneListFull(
 	sessionId: number,
 	userId: number
-): Promise<Sockets.Scenes.List.Response> {
+): Promise<{
+	reply: Sockets.Scenes.List.Response
+	isOwner: boolean
+}> {
 	// Read access: any session participant (owner or guest) can view scenes —
 	// this fires on every session page load, so an owner-only check here
 	// locks guests out of the session entirely, not just scene management.
@@ -266,22 +275,69 @@ async function buildSceneList(
 		...castFor(casts, s.id),
 		loreSources: sources.get(s.id) ?? null,
 		...causeKeys(causes.get(s.id)),
-		historyEntry: s.historyEntry
-			? {
-					id: s.historyEntry.id,
-					...historyDateOf(s.historyEntry),
-					isCompleted: s.historyEntry.fields?.isCompleted ?? false
-				}
-			: null
+		// An entry with no year (a legacy row) reads as no entry: the scene lists
+		// as unfiled, never at a Year 1 nobody wrote.
+		historyEntry:
+			s.historyEntry && historyDateOf(s.historyEntry).year !== null
+				? {
+						id: s.historyEntry.id,
+						...historyDateOf(s.historyEntry),
+						isCompleted: s.historyEntry.fields?.isCompleted ?? false
+					}
+				: null
 	}))
 
 	return {
-		// Present so the interest scope can be derived — one builder, so every
-		// emit of this event carries it: the handler's own reply and the three
-		// write cascades alike.
-		sessionId,
-		sceneList: sceneList as unknown as Sockets.Scenes.List.SceneWithEntry[]
+		isOwner: sessionAccess.isOwner,
+		reply: {
+			// Present so the interest scope can be derived — one builder, so every
+			// emit of this event carries it: the handler's own reply and the three
+			// write cascades alike.
+			sessionId,
+			sceneList: sceneList as unknown as Sockets.Scenes.List.SceneWithEntry[]
+		}
 	}
+}
+
+/** Whether any of `channels` is a channel other than `main`: the one test that decides if a view is read at all (CP8). */
+async function anyOffMain(channels: Iterable<string | null | undefined>): Promise<boolean> {
+	const { DEFAULT_CHANNEL, canonicalChannel } = await import("$lib/server/messages/channels")
+	for (const ch of channels) if (ch != null && canonicalChannel(ch) !== DEFAULT_CHANNEL) return true
+	return false
+}
+
+/**
+ * The list as `userId` is sent it: a guest (an administrator in another
+ * person's session included) gets no `summary` or `notes` text, only
+ * `hasSummary` (`sceneListShape.ts`).
+ */
+async function buildSceneList(
+	sessionId: number,
+	userId: number
+): Promise<Sockets.Scenes.List.Response> {
+	const { reply, isOwner } = await buildSceneListFull(sessionId, userId)
+	if (isOwner) return reply
+	// A scene on a channel or lane this person cannot read is no part of their list (CP8).
+	if (!(await anyOffMain(reply.sceneList.map((s) => (s as { channel?: string }).channel))))
+		return withoutSceneText(reply)
+	const [{ laneViewFor }, { scenePayloadFor }] = await Promise.all([
+		import("$lib/server/channels/lanes"),
+		import("$lib/server/channels/lanePush")
+	])
+	return withoutSceneText(
+		scenePayloadFor(await laneViewFor(db, sessionId, userId), "scenes:list", reply)
+	)
+}
+
+/**
+ * The full list for a broadcast: `broadcastToSessionUsers` shapes each
+ * recipient's copy (it looks the session's owner up once).
+ */
+async function buildSceneListForBroadcast(
+	sessionId: number,
+	userId: number
+): Promise<Sockets.Scenes.List.Response> {
+	return (await buildSceneListFull(sessionId, userId)).reply
 }
 
 export const sceneListHandler: Handler<
@@ -331,6 +387,9 @@ export const sceneCreateHandler: Handler<
 			const primerProblem = await primerRowEditProblem(db, lorebook.id)
 			if (primerProblem) throw new Error(primerProblem)
 		}
+		// A scene filed under a history day needs a timeline; one with no day is saved as ever.
+		if (historyEntryId != null && !(await timelineOfBook(db, lorebook.id)))
+			throw new Error(TIMELINE_OFF_SENTENCES.history)
 
 		// A scene written from a session is on the session's line — the branch
 		// it reads this book on — and a scene written anywhere else is on main.
@@ -495,6 +554,7 @@ export const sceneCreateHandler: Handler<
 				// scene (A18); the scene stands either way.
 				const report = await recordToTimeline(db, newScene.sessionId, {
 					reason: "scene",
+					userId,
 					sceneId: newScene.id,
 					historyEntryId: newScene.historyEntryId ?? undefined
 				})
@@ -567,6 +627,8 @@ export async function saveSceneSummary(input: {
 	by: "person" | "routine"
 	userId: number
 	params: Sockets.Scenes.Update.Params
+	/** Why a person's write was made: their own save, or a Restore from the scene's Edit history. */
+	cause?: "save" | "restore"
 	io?: unknown
 	emitToUser?: (event: string, data: any) => void | Promise<void>
 	/** The routine's run: the spec that ran, the model's name for the scene, and what the summary was written from. */
@@ -598,7 +660,21 @@ export async function saveSceneSummary(input: {
 	// A session's scene saved is a session writing the book: lore writes
 	// Off refuses it, as it refuses the scene's creation (plan A22). A
 	// scene with no session is a person at a book, which it does not touch.
-	if (existing.sessionId != null) {
+	// An update that carries only the scene lock is no lore write.
+	const lockOnly =
+		!byRoutine &&
+		typeof params.scene.sceneLock === "boolean" &&
+		(
+			[
+				"name",
+				"summary",
+				"selectedMessageIds",
+				"participantCharacters",
+				"mentionedCharacters",
+				"graphed"
+			] as const
+		).every((k) => params.scene[k] === undefined)
+	if (existing.sessionId != null && !lockOnly) {
 		const off = await loreWritesOffRefusal(db, existing.sessionId)
 		if (off) throw new Error(off)
 	}
@@ -619,6 +695,11 @@ export async function saveSceneSummary(input: {
 		mentionedCharacters,
 		graphed
 	} = params.scene
+	// The lock is a person's to set; the routine never carries it.
+	const sceneLock =
+		!byRoutine && typeof params.scene.sceneLock === "boolean"
+			? params.scene.sceneLock
+			: undefined
 
 	// Cast is only rewritten when the payload actually carries it; a rename
 	// or summary edit leaves the existing scene_characters rows alone. The routine
@@ -785,7 +866,8 @@ export async function saveSceneSummary(input: {
 					// A rename or a summary edit must not — otherwise every scene
 					// touched for any reason would claim it needs no extraction.
 					...(carriesCast ? { castResolvedAt: new Date() } : {}),
-					...(graphed !== undefined ? { graphed } : {})
+					...(graphed !== undefined ? { graphed } : {}),
+					...(sceneLock !== undefined ? { sceneLock } : {})
 				}
 		if (byRoutine) {
 			// Only while the scene still reads `running`: a person who saved, discarded
@@ -796,7 +878,8 @@ export async function saveSceneSummary(input: {
 				.where(
 					and(
 						eq(schema.scenes.id, params.scene.id),
-						eq(schema.scenes.summaryStatus, "running")
+						eq(schema.scenes.summaryStatus, "running"),
+						eq(schema.scenes.sceneLock, false)
 					)
 				)
 				.returning({ id: schema.scenes.id })
@@ -814,7 +897,8 @@ export async function saveSceneSummary(input: {
 			await writeSceneCast(
 				params.scene.id,
 				{ participantCharacters, mentionedCharacters },
-				tx
+				tx,
+				{ by: { userId }, cause: input.cause ?? "save" }
 			)
 		}
 
@@ -835,9 +919,13 @@ export async function saveSceneSummary(input: {
 				subjectId: existing.id,
 				ids: appliedIds
 			})
-			settled = await settleThrough(tx, existing.sessionId!, span.throughMessageId, {
-				userId
-			})
+			// The summary settles only its own channel's lines, even when its selection spans channels.
+			settled = await settleThrough(
+				tx,
+				existing.sessionId!,
+				{ sources: appliedIds, lane: existing.channel },
+				{ userId }
+			)
 		}
 	})
 
@@ -908,13 +996,20 @@ export async function saveSceneSummary(input: {
 		)
 	}
 
+	let note: string | undefined
+	if (!landed) {
+		if (sceneLockedAgainstRuns(updated)) {
+			const { sceneDisplayNames } = await import("$lib/server/scenes/liveScenes")
+			const shown = (await sceneDisplayNames(db, [updated])).get(updated.id)
+			note = RUN_LOCK_SENTENCES.scene(shown ?? updated.name ?? "This scene")
+		} else
+			note =
+				"The scene's summary changed while the routine was writing it, so the routine saved nothing."
+	}
+
 	return {
 		saved: landed,
-		...(landed
-			? {}
-			: {
-					note: "The scene's summary changed while the routine was writing it, so the routine saved nothing."
-				}),
+		...(note ? { note } : {}),
 		scene: { ...updated, ...(await readSceneCast(params.scene.id)) }
 	}
 }
@@ -1049,7 +1144,8 @@ export const sceneDeleteHandler: Handler<
  */
 async function buildScenedMessageIds(
 	sessionId: number,
-	userId: number
+	userId: number,
+	opts?: { forBroadcast?: boolean }
 ): Promise<Sockets.Scenes.SenedMessageIds.Response> {
 	// Read access: any session participant (owner or guest) — see buildSceneList.
 	const sessionAccess = await checkSessionAccess(sessionId, userId)
@@ -1059,20 +1155,45 @@ async function buildScenedMessageIds(
 
 	const scenes = await db.query.scenes.findMany({
 		where: eq(schema.scenes.sessionId, sessionId),
-		columns: { selectedMessageIds: true }
+		columns: { id: true, channel: true, selectedMessageIds: true }
 	})
 	// 🚧 And every line inside a live scene's range (lane E): the open
 	// scene's too, whose lines are recorded only when it closes.
 	const { liveRangeLineIds } = await import("$lib/server/scenes/liveScenes")
 	const scened = new Set(scenes.flatMap((s) => s.selectedMessageIds ?? []))
-	for (const messageId of (await liveRangeLineIds(db, sessionId)).keys())
-		scened.add(messageId)
+	const live = await liveRangeLineIds(db, sessionId)
+	for (const messageId of live.keys()) scened.add(messageId)
 
-	return {
+	const all: Sockets.Scenes.SenedMessageIds.Response = {
 		// Present so the interest scope can be derived — see `buildSceneList`.
 		sessionId,
 		scenedMessageIds: [...scened].sort((a, b) => a - b)
 	}
+	// The lines of a scene on a channel or lane are that scene's alone to name (CP8).
+	if (!(await anyOffMain(scenes.map((s) => s.channel)))) return all
+	const { canonicalChannel } = await import("$lib/server/messages/channels")
+	const channelOfScene = new Map(scenes.map((s) => [s.id, canonicalChannel(s.channel)]))
+	const lanes: Record<string, number[]> = {}
+	const note = (channel: string | undefined, id: number) => {
+		if (channel !== undefined && channel !== "main") (lanes[channel] ??= []).push(id)
+	}
+	for (const s of scenes) for (const id of s.selectedMessageIds ?? []) note(channelOfScene.get(s.id), id)
+	for (const [messageId, sceneId] of live) note(channelOfScene.get(sceneId), messageId)
+	// No line of an off-`main` scene is in the list: nothing to narrow, and the key is never sent.
+	if (!Object.keys(lanes).length) return all
+	if (opts?.forBroadcast) {
+		const { SCENED_LANES } = await import("$lib/server/channels/lanePush")
+		return { ...all, [SCENED_LANES]: lanes } as Sockets.Scenes.SenedMessageIds.Response
+	}
+	if (sessionAccess.isOwner) return all
+	const [{ laneViewFor }, { scenePayloadFor, SCENED_LANES }] = await Promise.all([
+		import("$lib/server/channels/lanes"),
+		import("$lib/server/channels/lanePush")
+	])
+	return scenePayloadFor(await laneViewFor(db, sessionId, userId), "scenes:scenedMessageIds", {
+		...all,
+		[SCENED_LANES]: lanes
+	})
 }
 
 export const scenedMessageIdsHandler: Handler<
@@ -1104,11 +1225,30 @@ export const sceneListByLorebookHandler: Handler<
 			isAdmin: !!socket.user?.isAdmin
 		})
 
-		const scenes = await db.query.scenes.findMany({
+		const allScenes = await db.query.scenes.findMany({
 			where: eq(schema.scenes.lorebookId, params.lorebookId),
 			orderBy: [asc(schema.scenes.historyEntryId), asc(schema.scenes.id)],
 			columns: SCENE_REPLY_COLUMNS
 		})
+
+		// A scene on a channel that not everyone in its session reads reaches
+		// that session's owner, and a member whose lane view allows the channel.
+		// One lane view per distinct session that has such a scene; a session
+		// whose scenes are all on `main` costs no statement.
+		const { parseChannel, DEFAULT_CHANNEL } = await import("@serene-pub/sdk")
+		const { laneViewFor, laneViewAllows } = await import("$lib/server/channels/lanes")
+		const views = new Map<number, Awaited<ReturnType<typeof laneViewFor>>>()
+		for (const s of allScenes) {
+			if (!s.sessionId || views.has(s.sessionId)) continue
+			if (s.channel && parseChannel(s.channel).slug !== DEFAULT_CHANNEL)
+				views.set(s.sessionId, await laneViewFor(db, s.sessionId, userId))
+		}
+		const scenes = allScenes.filter(
+			(s) =>
+				!s.sessionId ||
+				!views.has(s.sessionId) ||
+				laneViewAllows(views.get(s.sessionId)!, s.channel)
+		)
 
 		// Resolve session names in a single query. A share recipient reads the
 		// book, never the owner's sessions: no names, so none are resolved.
@@ -1207,6 +1347,14 @@ const compileReplyTo = new Map<string, { io: unknown; userId: number }>()
 const BRANCH_SESSION_SCENES =
 	"The scenes waiting here belong to a branch session, which compiles them on its own line."
 
+/** A session a compile left out: its scenes keep waiting, and `sentence` is what its refusal says to the reader. */
+type SkippedSession = {
+	sessionId: number
+	name: string | null
+	sentence: string
+	sceneIds: number[]
+}
+
 /**
  * Compiling forks the session first (owner 2026-11-10): a waiting scene of a
  * session still riding its parent's line is not this line's to compile, so
@@ -1214,24 +1362,32 @@ const BRANCH_SESSION_SCENES =
  * scene compiles on its own line. Only sessions attached to the compiled book
  * are forked, so no second book's lock is ever taken. Runs under the book's
  * calendar lock inside the caller's transaction; returns the scene ids it
- * forked away.
+ * forked away and the sessions it could not fork. A session whose line cannot
+ * be dated (`sessionLineRefusal`) is skipped before anything is written: it
+ * forks nothing, and its scenes stay waiting on the line they ride, outside
+ * what compiles, with the sentence `userId` hears.
  */
 async function forkRidingSessions(
 	tx: Parameters<typeof ensureSessionLine>[0],
 	lorebookId: number,
-	scenes: { id: number; sessionId: number | null; branchId: number | null }[]
-): Promise<number[]> {
+	scenes: { id: number; sessionId: number | null; branchId: number | null }[],
+	userId: number
+): Promise<{
+	forked: number[]
+	skipped: SkippedSession[]
+}> {
 	const sessionIds = [
 		...new Set(
 			scenes.map((s) => s.sessionId).filter((id): id is number => id != null)
 		)
 	]
-	if (sessionIds.length === 0) return []
+	if (sessionIds.length === 0) return { forked: [], skipped: [] }
 	const ridden = new Map(
 		(
 			await tx
 				.select({
 					id: schema.sessions.id,
+					name: schema.sessions.name,
 					branchId: schema.sessions.lorebookBranchId
 				})
 				.from(schema.sessions)
@@ -1242,17 +1398,38 @@ async function forkRidingSessions(
 						eq(schema.sessions.lorebookId, lorebookId)
 					)
 				)
-		).map((r) => [r.id, r.branchId ?? null])
+		).map((r) => [r.id, { branchId: r.branchId ?? null, name: r.name }])
 	)
 	const riding = scenes.filter(
 		(s) =>
 			s.sessionId != null &&
 			ridden.has(s.sessionId) &&
-			ridden.get(s.sessionId) === (s.branchId ?? null)
+			ridden.get(s.sessionId)!.branchId === (s.branchId ?? null)
 	)
-	for (const sessionId of new Set(riding.map((s) => s.sessionId!)))
-		await ensureSessionLine(tx, sessionId)
-	return riding.map((s) => s.id)
+	const skipped: SkippedSession[] = []
+	for (const sessionId of new Set(riding.map((s) => s.sessionId!))) {
+		const sentence = await sessionLineRefusal(tx, sessionId, userId)
+		if (sentence) {
+			skipped.push({
+				sessionId,
+				name: ridden.get(sessionId)!.name,
+				sentence,
+				sceneIds: riding.filter((s) => s.sessionId === sessionId).map((s) => s.id)
+			})
+			console.info(
+				`[scenes:compile] session ${sessionId} not forked: the story has no date to start its line at; its scenes keep waiting`
+			)
+			continue
+		}
+		await ensureSessionLine(tx, sessionId, userId)
+	}
+	const left = new Set(skipped.flatMap((s) => s.sceneIds))
+	return { forked: riding.filter((s) => !left.has(s.id)).map((s) => s.id), skipped }
+}
+
+/** The sentences of skipped sessions, said as one refusal. */
+function skippedSentences(skipped: { sentence: string }[]): string {
+	return skipped.map((s) => s.sentence).join(" ")
 }
 
 export const sceneCompileHandler: Handler<
@@ -1380,6 +1557,8 @@ export const sceneCompileHandler: Handler<
 		let byDate: { date: StoryDate | null; requestId?: string } | undefined
 		/** Scenes this press forked away from riding branch sessions (below). */
 		let forkedAway = 0
+		/** Riding sessions the press could not fork (no date to start their line at). */
+		let skippedSessions: SkippedSession[] = []
 		let resolvedModel:
 			| Awaited<ReturnType<typeof resolveCompileModel>>
 			| undefined
@@ -1396,6 +1575,7 @@ export const sceneCompileHandler: Handler<
 					: []
 			if (!book || book.userId !== userId)
 				return refuse("Lorebook not found or access denied.")
+			if (!(await timelineOfBook(db, lorebookId!))) return refuse(TIMELINE_OFF_SENTENCES.history)
 			if ((await bookLoreWriteMode(db, lorebookId!)) === "off")
 				return refuse(LORE_WRITES_OFF)
 			const date = asked.date == null ? null : storyDateFrom(asked.date)
@@ -1446,11 +1626,14 @@ export const sceneCompileHandler: Handler<
 					// Compiling forks the session first (owner 2026-11-10): the day's
 					// riding scenes leave `waiting`; the forks commit even when
 					// nothing else is left.
-					const forked = new Set(
-						await forkRidingSessions(tx, lorebookId!, waiting)
-					)
+					// A session that cannot be dated is skipped: its scenes stay waiting
+					// and are not compiled.
+					const riding = await forkRidingSessions(tx, lorebookId!, waiting, userId)
+					const forked = new Set(riding.forked)
 					if (forked.size > 0) forkedAway += forked.size
-					const compilable = waiting.filter((s) => !forked.has(s.id))
+					skippedSessions = riding.skipped
+					const left = new Set(riding.skipped.flatMap((s) => s.sceneIds))
+					const compilable = waiting.filter((s) => !forked.has(s.id) && !left.has(s.id))
 					if (compilable.length === 0) return null
 					// The line check below is satisfied by construction here:
 					// `historyEntryOfDate` returns only an entry `rowReadsOnLine`
@@ -1466,8 +1649,9 @@ export const sceneCompileHandler: Handler<
 						{ lorebookId: lorebookId!, branchId: askedBranchId, date },
 						{ create: true }
 					)
-					// A dateless press on a line with no dated entry makes Year 1,
-					// Month 1, Day 1; a moment before that is a refusal the entry
+					// A dateless press on a line with no dated entry files under the
+					// line's story clock's day, or is refused (`historyEntryOfDate`);
+					// a moment before the made entry's date is a refusal the entry
 					// path would make anyway, so the creation is rolled back here.
 					if (
 						made.created &&
@@ -1484,9 +1668,11 @@ export const sceneCompileHandler: Handler<
 			}
 			if (!resolved)
 				return refuse(
-					forkedAway > 0
-						? BRANCH_SESSION_SCENES
-						: "No scenes of that day are waiting to be compiled."
+					skippedSessions.length > 0
+						? skippedSentences(skippedSessions)
+						: forkedAway > 0
+							? BRANCH_SESSION_SCENES
+							: "No scenes of that day are waiting to be compiled."
 				)
 			if (resolved.created)
 				await relistEntries(socket, lorebookId!, HISTORY_TYPE_ID, emitToUser)
@@ -1521,6 +1707,7 @@ export const sceneCompileHandler: Handler<
 			)
 		if (!row || row.lorebook.userId !== userId)
 			return refuse("History entry not found or access denied.")
+		if (!(await timelineOfBook(db, row.lorebook.id))) return refuse(TIMELINE_OFF_SENTENCES.history)
 		// A compile folds what sessions played into the book: the owner's
 		// lore write mode Off refuses it before any work (plan A22). Its save
 		// is an ordinary entry edit, so the refusal sits here.
@@ -1590,25 +1777,36 @@ export const sceneCompileHandler: Handler<
 			).get(params.historyEntryId)?.length ?? 0) > 0
 		)
 			resolvedModel = await resolveCompileModel()
-		forkedAway += (
-			await db.transaction(async (tx) => {
-				await lockBookCalendar(tx, historyEntry.lorebookId)
-				return forkRidingSessions(
-					tx,
-					historyEntry.lorebookId,
-					(
-						await unfiledScenesByEntry(tx, {
-							lorebookId: historyEntry.lorebookId,
-							line
-						})
-					).get(params.historyEntryId) ?? []
-				)
-			})
-		).length
-		const dayUnfiled =
+		const ridingFork = await db.transaction(async (tx) => {
+			await lockBookCalendar(tx, historyEntry.lorebookId)
+			return forkRidingSessions(
+				tx,
+				historyEntry.lorebookId,
+				(
+					await unfiledScenesByEntry(tx, {
+						lorebookId: historyEntry.lorebookId,
+						line
+					})
+				).get(params.historyEntryId) ?? [],
+				userId
+			)
+		})
+		forkedAway += ridingFork.forked.length
+		skippedSessions = [
+			...skippedSessions.filter(
+				(s) =>
+					!ridingFork.skipped.some((r) => r.sessionId === s.sessionId) &&
+					!s.sceneIds.some((id) => ridingFork.forked.includes(id))
+			),
+			...ridingFork.skipped
+		]
+		// A skipped session's scenes keep waiting where they are, outside this compile.
+		const skippedSceneIds = new Set(ridingFork.skipped.flatMap((s) => s.sceneIds))
+		const dayUnfiled = (
 			(
 				await unfiledScenesByEntry(db, { lorebookId: historyEntry.lorebookId, line })
 			).get(params.historyEntryId) ?? []
+		).filter((s) => !skippedSceneIds.has(s.id))
 
 		// The scenes this line reads under this entry: main's shared ones and
 		// the chain's own, each ancestor's only up to its fork cut — never a
@@ -1635,9 +1833,11 @@ export const sceneCompileHandler: Handler<
 
 		if (scenes.length === 0)
 			return refuse(
-				forkedAway > 0
-					? BRANCH_SESSION_SCENES
-					: "No scenes found for this history entry."
+				skippedSessions.length > 0
+					? skippedSentences(skippedSessions)
+					: forkedAway > 0
+						? BRANCH_SESSION_SCENES
+						: "No scenes found for this history entry."
 			)
 
 		// The entry ask resolves its model here, after every refusal above; the
@@ -1667,7 +1867,7 @@ export const sceneCompileHandler: Handler<
 					historyEntryId: params.historyEntryId,
 					historyEntryDate,
 					lorebookId: historyEntry.lorebookId,
-					lorebookLabel: lorebook.name,
+					lorebookLabel: await bookShownName(db, lorebook),
 					branchId,
 					moment,
 					...(dayUnfiled.length > 0 && { sceneIds: dayUnfiled.map((x) => x.id) }),
@@ -1840,6 +2040,8 @@ export async function processScene(
 	opts: {
 		via?: { specId: string; registrationKey: string; minAge: number }
 		routine?: RoutineSceneSummary
+		/** A person's press of *Summarize*: a summarizer switched off refuses it (CP6). The routine, On close, Close out and the *Summarize all* queue never set it. */
+		pressed?: { isAdmin: boolean }
 	} = {}
 ): Promise<Sockets.Scenes.Process.Response | undefined> {
 
@@ -1856,9 +2058,17 @@ export async function processScene(
 	}
 	// Nothing drafted here could be saved with lore writes Off, so none is
 	// drafted — refused before a card starts, as a summarize is (plan A22).
+	// A press reads the summarizer's state once: switched off refuses here; found is the spec that runs.
+	let pressedSpec: string | null = null
 	if (scene.sessionId != null) {
 		const off = await loreWritesOffRefusal(db, scene.sessionId)
 		if (off) throw new Error(off)
+		if (opts.pressed) {
+			const summarizer = await summaryRegistrationStateOf(db, scene.sessionId, "scene")
+			if (summarizer.state === "switchedOff")
+				throw new Error(summarizerOffSentence("scene", summarizer.by, opts.pressed))
+			if (summarizer.state === "found") pressedSpec = summarizer.found.spec
+		}
 	}
 
 	// Register the activity BEFORE any queued work.
@@ -1913,7 +2123,15 @@ export async function processScene(
 			sceneId: params.sceneId,
 			sceneName: shownSceneName ?? undefined,
 			lorebookId: scene.lorebookId,
-			lorebookLabel: lorebook.name,
+			lorebookLabel: await bookShownName(db, {
+				name: lorebook.name,
+				sessionId: (
+					await db
+						.select({ sessionId: schema.lorebooks.sessionId })
+						.from(schema.lorebooks)
+						.where(eq(schema.lorebooks.id, lorebook.id))
+				)[0]?.sessionId ?? null
+			}),
 			historyEntryId: scene.historyEntryId ?? undefined,
 			ephemeralOnCancel:
 				params.ephemeralOnCancel === true || inheritedEphemeral,
@@ -2079,28 +2297,8 @@ export async function processScene(
 			return failRun("No messages found for this scene.")
 		}
 
-		const charIds = [
-			...new Set(
-				rawMessages
-					.filter((m) => m.characterId)
-					.map((m) => m.characterId!)
-			)
-		]
-		const personaIds = [
-			...new Set(
-				rawMessages.filter((m) => m.personaId).map((m) => m.personaId!)
-			)
-		]
-
-		const knownCast = await buildSceneCastList(
-			params.sceneId,
-			scene.lorebookId,
-			scene.sessionId ?? null
-		)
-
 		/**
-		 * The scene summarize pipeline — its own namespace, with the cast
-		 * extraction step the other three lore types do not carry. Stopped
+		 * The scene summarize pipeline — its own namespace. Stopped
 		 * before its `save` consumer: this handler's result goes to the
 		 * Review & Save screen, and the save there is the person's act.
 		 */
@@ -2109,8 +2307,6 @@ export async function processScene(
 			name?: string
 			raw: string
 			batchCount: number
-			participantCharacters?: any[]
-			mentionedCharacters?: any[]
 		}
 		// A failure here — the model's service, a query — reaches the catch
 		// that ends this run's card, in the card's own sentence.
@@ -2125,7 +2321,9 @@ export async function processScene(
 		// `via` (Close out): a registration's own pipeline, not the genre's summarize-scene.
 		const resolvedSpec: { specId: string; note?: string } = opts.via
 			? { specId: opts.via.specId }
-			: await resolveSummarizeSceneSpec(db, scene.sessionId)
+			: pressedSpec
+				? { specId: pressedSpec }
+				: await resolveSummarizeSceneSpec(db, scene.sessionId)
 
 		let batchesSeen = 0
 		const progress = (data: {
@@ -2171,7 +2369,6 @@ export async function processScene(
 					// (`sceneId`, `channel`, `openedAt`, `closedAt`) and
 					// the asides beside it.
 					messageIds: sceneMessageIds,
-					knownCast,
 					sceneId: scene.id,
 					channel: scene.channel,
 					// What the transcript's preamble names (`render`'s
@@ -2227,16 +2424,25 @@ export async function processScene(
 			(receipt.nodes.find((n: any) => n.nodeKey === key) as any)
 				?.output
 		const content: string | undefined = nodeOut("synth")?.content
-		const castOut = nodeOut("cast")?.cast
 
 		if (!content) {
 			const why =
 				receipt.haltReason ??
 				"the pipeline stopped without producing a summary"
+			// Only an administrator reads the reason; the routine has no
+			// socket, so the reader is looked up by id.
+			const reader = await db.query.users.findFirst({
+				where: eq(schema.users.id, userId),
+				columns: { isAdmin: true }
+			})
 			return failRun(
-				receipt.haltNodeKey
-					? `${why} (at '${receipt.haltNodeKey}')`
-					: why
+				haltExplanationFor(
+					reader,
+					"summary",
+					receipt.haltNodeKey
+						? `${why} (at '${receipt.haltNodeKey}')`
+						: why
+				)
 			)
 		}
 
@@ -2248,9 +2454,7 @@ export async function processScene(
 				String(n.typeId ?? "").startsWith(
 					"core:oracle/summarize-batch"
 				)
-			).length,
-			participantCharacters: castOut?.participants,
-			mentionedCharacters: castOut?.mentioned
+			).length
 		}
 
 		// Cooperating abort can make the call above resolve normally (with a
@@ -2330,71 +2534,42 @@ export async function processScene(
 			processedBySpecId: resolvedSpec.specId
 		})
 
-		// Resolve the LLM's raw name output against the same knownCast built
-		// above — a name that matches nothing becomes a suggested name
-		// instead of an immediate new binding, so the user gets to accept or
-		// reject it on the Review & Save screen before anything is created
-		// (see resolveOrCreateBindingByName, called at Save time).
-		const {
-			participantIds,
-			mentionedIds,
-			suggestedParticipants,
-			suggestedMentioned
-		} = (() => {
-			const participants = resolveCharacterRefs(
-				result.participantCharacters ?? [],
-				knownCast
-			)
-			// ⚠ ICED (plan §1/§6). `result.mentionedCharacters` is deliberately
-			// not resolved: `mentioned` is derived from `message_annotations`
-			// now (utils/sceneMentions.ts) and is internal — §6 ruled it is not
-			// surfaced — so the Review & Save screen has nothing to write back.
-			// The field is left on `result` so reviving the extraction is a
-			// one-line change rather than a re-derivation.
-			const suggested = reconcileSuggestedNames(
-				participants.suggestedNames,
-				[]
-			)
-			return {
-				participantIds: participants.ids,
-				mentionedIds: [] as number[],
-				suggestedParticipants: suggested.participants,
-				suggestedMentioned: suggested.mentioned
-			}
-		})()
-
-		// Guarantee: whoever actually sent a message in this scene is a
-		// participant, regardless of what the extraction LLM decided —
-		// charIds/personaIds (every distinct sender) were already computed
-		// above for building sender names.
+		// ⚠ The seed never reads a model's cast (who spoke is code's to decide, P1);
+		// a person adds anyone else by hand in the review. `mentioned` is derived
+		// from `message_annotations` (utils/sceneMentions.ts) and is internal, not
+		// surfaced.
+		// The seed is the senders core's cast rule keeps: who sent at least one
+		// line and whose place does not rule them out (`sceneCastSpeakers`).
 		//
 		// A sender whose card was deleted, and no member has, is left out
 		// rather than given a member (null).
+		const { sceneCastSpeakers } = await import(
+			"$lib/server/scenes/liveScenes"
+		)
+		const speakers = await sceneCastSpeakers(
+			db,
+			{ sessionId: scene.sessionId!, lorebookId: scene.lorebookId },
+			rawMessages as any
+		)
 		const senderBindingIds = new Set<number>()
-		for (const characterId of [...charIds, ...personaIds]) {
+		for (const ref of speakers) {
+			const [kind, id] = ref.split(":")
+			if (kind === "member") {
+				senderBindingIds.add(Number(id))
+				continue
+			}
 			const memberId = await resolveOrCreateBinding({
 				lorebookId: scene.lorebookId,
-				characterId
+				characterId: Number(id)
 			})
 			if (memberId != null) senderBindingIds.add(memberId)
 		}
 
-		const {
-			participants: resolvedParticipants,
-			mentioned: resolvedMentioned
-		} = reconcileParticipantsAndMentioned(
-			participantIds,
-			mentionedIds,
-			senderBindingIds
-		)
-
 		const pendingResult = {
 			content: result.content ?? result.raw ?? "",
 			name: result.name ?? shownSceneName ?? scene.name ?? undefined,
-			participantCharacters: resolvedParticipants,
-			mentionedCharacters: resolvedMentioned,
-			suggestedParticipantCharacters: suggestedParticipants,
-			suggestedMentionedCharacters: suggestedMentioned,
+			participantCharacters: [...senderBindingIds],
+			mentionedCharacters: [] as number[],
 			raw: result.raw
 		}
 
@@ -2454,14 +2629,16 @@ export async function processScene(
  */
 const sceneProcessHandlerVia = (
 	via?: { specId: string; registrationKey: string; minAge: number },
-	routine?: RoutineSceneSummary
+	routine?: RoutineSceneSummary,
+	pressed = false
 ): Handler<Sockets.Scenes.Process.Params, Sockets.Scenes.Process.Response> =>
 	refusable(
 		"scenes:process",
 		async (socket, params: Sockets.Scenes.Process.Params, emitToUser) =>
 			(await processScene(socket.user!.id, params, emitToUser, {
 				...(via ? { via } : {}),
-				...(routine ? { routine } : {})
+				...(routine ? { routine } : {}),
+				...(pressed ? { pressed: { isAdmin: socket.user!.isAdmin === true } } : {})
 			})) as Sockets.Scenes.Process.Response,
 		"The scene could not be summarized.",
 		undefined,
@@ -2471,7 +2648,7 @@ const sceneProcessHandlerVia = (
 export const sceneProcessHandler: Handler<
 	Sockets.Scenes.Process.Params,
 	Sockets.Scenes.Process.Response
-> = sceneProcessHandlerVia()
+> = sceneProcessHandlerVia(undefined, undefined, true)
 
 /**
  * Delete a scene that existed only to carry a summarize run, when that run is
@@ -2535,6 +2712,8 @@ activityStore.setSceneReviewDiscarded(async (sceneId, statusBefore) => {
 activityStore.setCompileReviewApplied(async (activity) => {
 	await db.transaction(async (tx) => {
 		await lockBookCalendar(tx, activity.lorebookId)
+		// A review begun while the timeline was on files nothing once it is off.
+		if (!(await timelineOfBook(tx, activity.lorebookId))) return
 		let line: Line
 		try {
 			line = await lineOfBook(tx, activity.lorebookId, activity.branchId)
@@ -2636,7 +2815,7 @@ async function replyLiveScene(
 	// 🚧 A boundary moved, so which cues are offered may have (a scene
 	// opened at or past a cue makes it moot) — and a scene that closed here
 	// is summarized now when the session's summaries run on close (§5).
-	await emitToUser("scenes:cues", () => buildSceneCuesReply(sessionId))
+	await emitToUser("scenes:cues", () => buildSceneCuesReply(sessionId, userId))
 	const closed = [
 		...(result.closedScene ? [result.closedScene.id] : []),
 		...(event === "scenes:close" || extra.closesScene ? [result.scene.id] : [])
@@ -2822,84 +3001,87 @@ async function recordClose(
 }
 
 /**
- * 🚧 Close out's scene half (pr-6 R-d): the closing scene(s) over a stretch of `main`, filed as `scenes:open` (closeAt)
- * and `scenes:close` file them — the timeline record (`recordClose`), then `scenes:list`, `scenes:scenedMessageIds` and
- * `scenes:cues` to the caller — but never the On-close summary (Close out summarizes them itself). Oldest first.
+ * 🚧 Close out's scene half (pr-6 R-d, CP5): one stretch per story lane, each closed and filed on its own lane, filed as
+ * `scenes:open` (closeAt) and `scenes:close` file them — the timeline record (`recordClose`), then `scenes:list`,
+ * `scenes:scenedMessageIds` and `scenes:cues` to the caller once after every lane — but never the On-close summary
+ * (Close out summarizes them itself). Lanes in the order given, oldest first within a lane.
  */
 export async function fileClosingScenes(
 	userId: number,
-	stretch: { sessionId: number; fromMessageId: number; throughMessageId: number },
+	filing: {
+		sessionId: number
+		stretches: Array<{ channel: string; fromMessageId: number; throughMessageId: number }>
+	},
 	emitToUser: (event: string, data: any) => void | Promise<void>
 ): Promise<number[]> {
 	const { openScene, closeScene } = await import("$lib/server/scenes/liveScenes")
-	const [{ liveMessageWhere }, { DEFAULT_CHANNEL }] = await Promise.all([
-		import("$lib/server/messages/store"),
-		import("$lib/server/messages/channels")
-	])
-	const { sessionId, fromMessageId, throughMessageId } = stretch
+	const { liveMessageWhere } = await import("$lib/server/messages/store")
+	const { sessionId } = filing
 	const cause = { kind: "user" as const, userId }
-	const [open] = await db
-		.select({ id: schema.scenes.id, openedAt: schema.scenes.openedAtMessageId })
-		.from(schema.scenes)
-		.where(
-			and(
-				eq(schema.scenes.sessionId, sessionId),
-				eq(schema.scenes.channel, DEFAULT_CHANNEL),
-				sql`${schema.scenes.openedAtMessageId} IS NOT NULL AND ${schema.scenes.closedAtMessageId} IS NULL`
-			)
-		)
-		.limit(1)
 	const results: import("$lib/server/scenes/liveScenes").LiveSceneResult[] = []
 	const scenesFiled: number[] = []
-	if (open && open.openedAt != null) {
-		const m = schema.sessionMessages
-		const [gap] = await db
-			.select({ newest: sql<number | null>`max(${m.id})` })
-			.from(m)
+	for (const { channel, fromMessageId, throughMessageId } of filing.stretches) {
+		const [open] = await db
+			.select({ id: schema.scenes.id, openedAt: schema.scenes.openedAtMessageId })
+			.from(schema.scenes)
 			.where(
 				and(
-					eq(m.sessionId, sessionId),
-					eq(m.channel, DEFAULT_CHANNEL),
-					liveMessageWhere(m.rewindOrdinal),
-					sql`${m.id} >= ${fromMessageId} AND ${m.id} < ${open.openedAt}`
+					eq(schema.scenes.sessionId, sessionId),
+					eq(schema.scenes.channel, channel),
+					sql`${schema.scenes.openedAtMessageId} IS NOT NULL AND ${schema.scenes.closedAtMessageId} IS NULL`
 				)
 			)
-		if (gap?.newest != null) {
-			const before = await openScene(db, {
-				sessionId,
+			.limit(1)
+		if (open && open.openedAt != null) {
+			const m = schema.sessionMessages
+			const [gap] = await db
+				.select({ newest: sql<number | null>`max(${m.id})` })
+				.from(m)
+				.where(
+					and(
+						eq(m.sessionId, sessionId),
+						eq(m.channel, channel),
+						liveMessageWhere(m.rewindOrdinal),
+						sql`${m.id} >= ${fromMessageId} AND ${m.id} < ${open.openedAt}`
+					)
+				)
+			if (gap?.newest != null) {
+				const before = await openScene(db, {
+					sessionId,
+					userId,
+					channel,
+					atMessageId: fromMessageId,
+					closeAt: Number(gap.newest),
+					cause
+				})
+				results.push(before)
+				scenesFiled.push(before.scene.id)
+			}
+			const closed = await closeScene(db, {
+				sceneId: open.id,
 				userId,
-				channel: DEFAULT_CHANNEL,
-				atMessageId: fromMessageId,
-				closeAt: Number(gap.newest),
+				atMessageId: throughMessageId,
 				cause
 			})
-			results.push(before)
-			scenesFiled.push(before.scene.id)
+			results.push(closed)
+			scenesFiled.push(closed.scene.id)
+		} else {
+			const one = await openScene(db, {
+				sessionId,
+				userId,
+				channel,
+				atMessageId: fromMessageId,
+				closeAt: throughMessageId,
+				cause
+			})
+			results.push(one)
+			scenesFiled.push(one.scene.id)
 		}
-		const closed = await closeScene(db, {
-			sceneId: open.id,
-			userId,
-			atMessageId: throughMessageId,
-			cause
-		})
-		results.push(closed)
-		scenesFiled.push(closed.scene.id)
-	} else {
-		const one = await openScene(db, {
-			sessionId,
-			userId,
-			channel: DEFAULT_CHANNEL,
-			atMessageId: fromMessageId,
-			closeAt: throughMessageId,
-			cause
-		})
-		results.push(one)
-		scenesFiled.push(one.scene.id)
 	}
 	for (const r of results) await recordClose(r)
 	await emitToUser("scenes:list", () => buildSceneList(sessionId, userId))
 	await emitToUser("scenes:scenedMessageIds", () => buildScenedMessageIds(sessionId, userId))
-	await emitToUser("scenes:cues", () => buildSceneCuesReply(sessionId))
+	await emitToUser("scenes:cues", () => buildSceneCuesReply(sessionId, userId))
 	return scenesFiled
 }
 
@@ -2910,7 +3092,8 @@ export async function fileClosingScenes(
  * settings, resolved. One builder, so the reply and every push agree.
  */
 export async function buildSceneCuesReply(
-	sessionId: number
+	sessionId: number,
+	readerUserId?: number
 ): Promise<Sockets.Scenes.Cues.Response> {
 	const [{ offeredSceneCues }, { sessionSceneContext }] = await Promise.all([
 		import("$lib/server/scenes/boundaryWatcher"),
@@ -2918,12 +3101,21 @@ export async function buildSceneCuesReply(
 	])
 	const ctx = await sessionSceneContext(db, sessionId)
 	const { DEFAULT_SCENE_SETTINGS } = await import("@serene-pub/sdk")
-	return {
+	const reply: Sockets.Scenes.Cues.Response = {
 		sessionId,
 		cues: ctx ? await offeredSceneCues(db, sessionId) : [],
 		settings: ctx?.settings ?? DEFAULT_SCENE_SETTINGS,
 		mayPlace: ctx?.mayPlace ?? false
 	}
+	// With a reader, a cue on a channel or lane they cannot read is left out (CP8);
+	// with none, the full payload is returned and the push path narrows it per recipient.
+	if (readerUserId === undefined || readerUserId === ctx?.ownerId) return reply
+	if (!(await anyOffMain(reply.cues.map((c) => (c as { channel?: string }).channel)))) return reply
+	const [{ laneViewFor }, { scenePayloadFor }] = await Promise.all([
+		import("$lib/server/channels/lanes"),
+		import("$lib/server/channels/lanePush")
+	])
+	return scenePayloadFor(await laneViewFor(db, sessionId, readerUserId), "scenes:cues", reply)
 }
 
 /**
@@ -2956,13 +3148,31 @@ export function runSceneSummaries(
 	})()
 }
 
+/** The scenes of `sceneIds` a run may write (none locked): the summaries that start by themselves take only these. */
+export async function sceneIdsOpenToRuns(
+	sceneIds: readonly number[]
+): Promise<number[]> {
+	if (!sceneIds.length) return []
+	const locked = await db
+		.select({ id: schema.scenes.id })
+		.from(schema.scenes)
+		.where(
+			and(
+				inArray(schema.scenes.id, [...sceneIds]),
+				eq(schema.scenes.sceneLock, true)
+			)
+		)
+	const held = new Set(locked.map((r) => r.id))
+	return sceneIds.filter((id) => !held.has(id))
+}
+
 /**
  * 🚧 The scene summaries routine's start (the host's outlet calls this and
  * nothing else): the session genre's scene summarizer runs for a finished
  * scene in the background, as the session's owner, as a routine's run (its
  * model calls queue after people's). `review` parks the result for the
  * owner's review; `full` saves it by itself. Refuses with a sentence when the
- * scene is gone, not this session's, no longer `none`, or the save's own
+ * scene is gone, not this session's, not `none` any more, or the save's own
  * refusals say no (the owner's lorebook, the primer, lore writes Off).
  * Returns at once; the run is never awaited and is its own root.
  */
@@ -2978,6 +3188,14 @@ export async function startRoutineSceneSummary(params: {
 	})
 	if (!scene || scene.sessionId !== sessionId)
 		return { started: false, note: "That scene is not in this session." }
+	if (sceneLockedAgainstRuns(scene)) {
+		const { sceneDisplayNames } = await import("$lib/server/scenes/liveScenes")
+		const shown = (await sceneDisplayNames(db, [scene])).get(scene.id)
+		return {
+			started: false,
+			note: RUN_LOCK_SENTENCES.scene(shown ?? scene.name ?? "This scene")
+		}
+	}
 	if (scene.summaryStatus !== "none")
 		return { started: false, note: "That scene's summary is already written, running or waiting." }
 	const [session] = await db
@@ -3023,7 +3241,7 @@ async function summarizeOnClose(
 		const { sessionSceneContext } = await import("$lib/server/sessions/sceneSettings")
 		const ctx = await sessionSceneContext(db, sessionId)
 		if (ctx?.settings.summary !== "onClose") return
-		void runSceneSummaries(sceneIds, userId, emitToUser)
+		void runSceneSummaries(await sceneIdsOpenToRuns(sceneIds), userId, emitToUser)
 	} catch (err) {
 		console.warn("[scenes] the summaries on close did not start:", err)
 	}
@@ -3043,7 +3261,7 @@ export async function pushSceneList(
 		"$lib/server/sockets/utils/broadcastHelpers"
 	)
 	await broadcastToSessionUsers(io as any, params.sessionId, "scenes:list", () =>
-		buildSceneList(params.sessionId, params.userId)
+		buildSceneListForBroadcast(params.sessionId, params.userId)
 	)
 }
 
@@ -3075,15 +3293,15 @@ export async function afterBoundaryPlaced(
 			"$lib/server/sockets/utils/broadcastHelpers"
 		)
 		await broadcastToSessionUsers(io as any, sessionId, "scenes:list", () =>
-			buildSceneList(sessionId, userId)
+			buildSceneListForBroadcast(sessionId, userId)
 		)
 		await broadcastToSessionUsers(
 			io as any,
 			sessionId,
 			"scenes:scenedMessageIds",
-			() => buildScenedMessageIds(sessionId, userId)
+			() => buildScenedMessageIds(sessionId, userId, { forBroadcast: true })
 		)
-		await emitToOwner("scenes:cues", () => buildSceneCuesReply(sessionId))
+		await emitToOwner("scenes:cues", () => buildSceneCuesReply(sessionId, userId))
 		// The history list's unfiledSceneCount follows the scenes (Compile's gate).
 		if (params.lorebookId != null)
 			await relistEntries(
@@ -3106,7 +3324,7 @@ export const sceneCuesHandler: Handler<
 		const sessionId = Number(params?.sessionId)
 		const access = await checkSessionAccess(sessionId, socket.user!.id)
 		if (!access.hasAccess) throw new Error("Session not found or access denied.")
-		const res = await buildSceneCuesReply(sessionId)
+		const res = await buildSceneCuesReply(sessionId, socket.user!.id)
 		emitToUser("scenes:cues", res)
 		return res
 	},
@@ -3144,7 +3362,7 @@ export const sceneDecideCueHandler: Handler<
 				emitToUser
 			)
 		} else {
-			await emitToUser("scenes:cues", () => buildSceneCuesReply(decided.sessionId))
+			await emitToUser("scenes:cues", () => buildSceneCuesReply(decided.sessionId, userId))
 		}
 		return res
 	},
@@ -3209,6 +3427,9 @@ export const sceneProcessAllHandler: Handler<
 		const ctx = await sessionSceneContext(db, sessionId)
 		if (ctx?.settings.summary === "never")
 			throw new Error("This session's scene summaries are off (Summaries: Never).")
+		const summarizer = await summaryRegistrationStateOf(db, sessionId, "scene")
+		if (summarizer.state === "switchedOff")
+			throw new Error(summarizerOffSentence("scene", summarizer.by, { isAdmin: socket.user!.isAdmin === true }))
 		const asked = Array.isArray(params?.sceneIds)
 			? new Set(params.sceneIds.map(Number).filter(Number.isInteger))
 			: null
@@ -3255,7 +3476,7 @@ export const sceneOpenScenesHandler: Handler<
 				import("$lib/server/sessions/sceneSettings")
 			])
 		const { bookCalendarOf } = await import("$lib/server/state/storyTime")
-		const open = await db
+		let open = await db
 			.select()
 			.from(schema.scenes)
 			.where(
@@ -3266,6 +3487,12 @@ export const sceneOpenScenesHandler: Handler<
 				)
 			)
 			.orderBy(asc(schema.scenes.id))
+		// A scene on a channel or lane the asker cannot read is not looked at: no name, cause, cast or date is computed for it (CP8).
+		if (!access.isOwner && (await anyOffMain(open.map((s) => s.channel)))) {
+			const { laneViewFor, laneViewAllows } = await import("$lib/server/channels/lanes")
+			const view = await laneViewFor(db, sessionId, socket.user!.id)
+			open = open.filter((s) => laneViewAllows(view, s.channel))
+		}
 		const [shownNames, causes] = await Promise.all([
 			sceneDisplayNames(db, open),
 			sceneCauses(db, open)

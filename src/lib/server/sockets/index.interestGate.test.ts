@@ -33,6 +33,7 @@ const GATED_BOOM = "gated:boom"
 const GATED_SCOPED = "gated:scoped"
 const UNGATED_PUSH = "ungated:push"
 const GENERIC_ERROR = "An error occurred while processing your request."
+const ADMINISTRATOR_SUGGESTION = "An administrator can see the details."
 
 const seam = vi.hoisted(() => {
 	/** `gated:boom:error` is gated ON PURPOSE — see the `:error` test. */
@@ -40,7 +41,10 @@ const seam = vi.hoisted(() => {
 		"gated:push",
 		"gated:boom",
 		"gated:boom:error",
-		"gated:scoped"
+		"gated:scoped",
+		// The real streamed-frame event: its scope comes from the REAL table
+		// (`scopeOfPayload` falls through to it), only the gate is stood in.
+		"sessionMessageDelta"
 	])
 	/** The invented event's scope, in the shape the real table's entries take. */
 	const SCOPED_EVENTS = new Map<string, (payload: any) => unknown>([
@@ -313,6 +317,37 @@ describe("a gated, scoped event", () => {
 		expect(h.emits.map((e) => e.target)).toEqual(["s1"])
 	})
 
+	test("the streamed frame is scoped on `sessionId` through the real table", async () => {
+		const h = fresh()
+		const watching = h.connect("s1", NON_ADMIN)
+		const elsewhere = h.connect("s2", NON_ADMIN)
+		await watching.fire("interest:sync", {
+			keys: ["sessionMessageDelta#42"]
+		})
+		await elsewhere.fire("interest:sync", {
+			keys: ["sessionMessageDelta#9"]
+		})
+
+		watching.emitToUser("sessionMessageDelta", {
+			sessionId: 42,
+			id: 7,
+			content: "hi",
+			reasoning: null
+		})
+		expect(h.emits.map((e) => e.target)).toEqual(["s1"])
+	})
+
+	test("a streamed frame without `sessionId` reaches no scoped declaration", async () => {
+		const h = fresh()
+		const watching = h.connect("s1", NON_ADMIN)
+		await watching.fire("interest:sync", {
+			keys: ["sessionMessageDelta#42"]
+		})
+
+		watching.emitToUser("sessionMessageDelta", { id: 7, content: "hi" })
+		expect(h.emits).toEqual([])
+	})
+
 	test("a bare declaration still takes every scope", async () => {
 		const h = fresh()
 		const client = h.connect("s1", NON_ADMIN)
@@ -449,6 +484,23 @@ describe("the generic {event}:error fallback", () => {
 			{
 				target: "s1",
 				event: `${GATED_BOOM}:error`,
+				data: { error: `${GENERIC_ERROR} ${ADMINISTRATOR_SUGGESTION}` }
+			}
+		])
+	})
+})
+
+describe("the generic fallback for an administrator", () => {
+	test("is the sentence alone, with no suggestion to ask one", async () => {
+		const h = fresh()
+		const client = h.connect("s3", ADMIN)
+
+		await client.fire(GATED_BOOM, {})
+
+		expect(h.emits).toEqual([
+			{
+				target: "s3",
+				event: `${GATED_BOOM}:error`,
 				data: { error: GENERIC_ERROR }
 			}
 		])
@@ -469,7 +521,11 @@ describe("a refusal answers the tab that asked", () => {
 		await asking.fire(GATED_BOOM, {})
 
 		expect(h.emits).toEqual([
-			{ target: "s1", event: `${GATED_BOOM}:error`, data: { error: GENERIC_ERROR } }
+			{
+				target: "s1",
+				event: `${GATED_BOOM}:error`,
+				data: { error: `${GENERIC_ERROR} ${ADMINISTRATOR_SUGGESTION}` }
+			}
 		])
 	})
 

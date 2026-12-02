@@ -15,6 +15,8 @@
 		type StoryCalendar,
 		type StoryDate
 	} from "$lib/shared/lorebooks/storyDate"
+	import { leapRuleWords } from "$lib/shared/lorebooks/leapRule"
+	import LeapRuleRows from "./LeapRuleRows.svelte"
 	import { openBookTime } from "./bookTime.svelte"
 
 	/**
@@ -28,7 +30,7 @@
 	 */
 	interface Props {
 		lorebookId: number
-		/** A date of this book to spell the example with; absent → Year 1. */
+		/** A date of this book to spell the example with; absent → today's date in the browser. */
 		sample: StoryDate | null
 		hasUnsavedChanges?: boolean
 	}
@@ -54,6 +56,10 @@
 
 	let editing = $derived(draft !== null)
 	let problems = $derived(draft ? storyCalendarProblems(draft) : [])
+	/** The list under the editor leaves out the leap rule's problems: its rows say them. */
+	let shownProblems = $derived(
+		problems.filter((p) => !p.startsWith("A leap rule"))
+	)
 	let dirty = $derived(
 		draft !== null && JSON.stringify(draft) !== JSON.stringify(stored)
 	)
@@ -64,12 +70,25 @@
 	let exampleDate = $derived<StoryDate>(
 		sample && sample.month != null && sample.day != null
 			? sample
-			: { year: sample?.year ?? 1, month: 1, day: 1 }
+			: sample?.year != null
+				? { year: sample.year, month: 1, day: 1 }
+				: openBookTime.start?.date
+					? {
+							year: openBookTime.start.date.year,
+							month: openBookTime.start.date.month ?? 1,
+							day: openBookTime.start.date.day ?? 1
+						}
+					: todayOnBrowserClock()
 	)
 	/** The calendar the example is spelled through: the draft when editing. */
 	let shown = $derived(draft ?? stored)
+	/** The last draft with no problem this edit held; the example never spells dates through a half-valid calendar. */
+	let lastValid = $state<StoryCalendar | null>(null)
+	$effect(() => {
+		if (draft && !problems.length) lastValid = copy($state.snapshot(draft))
+	})
 	let example = $derived.by(() => {
-		const cal = problems.length ? null : shown
+		const cal = problems.length ? (lastValid ?? stored) : shown
 		const next = nextStoryDate(exampleDate, cal)
 		return {
 			full: formatDate(exampleDate, cal),
@@ -79,11 +98,18 @@
 		}
 	})
 
+	/** Today from the browser's clock: the example date when the book offers none. Never year 1. */
+	function todayOnBrowserClock(): StoryDate {
+		const now = new Date()
+		return { year: now.getFullYear(), month: now.getMonth() + 1, day: now.getDate() }
+	}
+
 	function copy(cal: StoryCalendar): StoryCalendar {
 		return JSON.parse(JSON.stringify(cal))
 	}
 
 	function startFrom(cal: StoryCalendar | null) {
+		lastValid = null
 		draft = cal
 			? copy(cal)
 			: { months: [{ name: "", days: 30 }], yearLabel: "Year" }
@@ -91,6 +117,7 @@
 
 	function cancel() {
 		draft = null
+		lastValid = null
 		check = null
 		refusal = ""
 		confirmingFreeForm = false
@@ -212,9 +239,6 @@
 			delete draft!.firstWeekday
 		}
 	}
-	function toggleLeap(on: boolean) {
-		draft!.leap = on ? { every: 4, month: 1 } : null
-	}
 	function addEra() {
 		const eras = draft!.eras ?? []
 		const last = eras[eras.length - 1]?.start
@@ -273,13 +297,11 @@
 				{stored.months.length} months, {stored.months.reduce(
 					(n, m) => n + m.days,
 					0
-				)} days a year{stored.leap
-					? `, one more every ${stored.leap.every} years`
-					: ""}{stored.weekdays?.length
+				)} days a year{stored.weekdays?.length
 					? `; a ${stored.weekdays.length}-day week`
 					: ""}{stored.eras?.length
 					? `; ${stored.eras.map((e) => e.name).join(" / ")}`
-					: ""}. Dates are checked against it as they are written, and
+					: ""}. {#if stored.leap}{leapRuleWords(stored.leap, stored.months)}{" "}{/if}Dates are checked against it as they are written, and
 				the next date in sequence rolls over by it.
 			</p>
 			<div class="flex flex-wrap gap-2">
@@ -368,47 +390,7 @@
 
 		<fieldset class="space-y-2">
 			<legend class="text-sm font-semibold">Leap day</legend>
-			<label class="flex items-center gap-2 text-sm">
-				<input
-					type="checkbox"
-					class="checkbox"
-					checked={!!draft.leap}
-					onchange={(e) =>
-						toggleLeap((e.currentTarget as HTMLInputElement).checked)}
-				/>
-				One more day in a month, every few years
-			</label>
-			{#if draft.leap}
-				<div class="flex flex-wrap items-center gap-2 text-sm">
-					<span>Every</span>
-					<input
-						class="input preset-filled-surface-200-800 w-20 rounded-lg text-sm"
-						type="number"
-						min="1"
-						aria-label="Leap year every how many years"
-						value={draft.leap.every}
-						oninput={(e) =>
-							(draft!.leap!.every = whole(
-								(e.currentTarget as HTMLInputElement).valueAsNumber,
-								0
-							))}
-					/>
-					<span>years, in</span>
-					<Select
-						label="The month that takes the leap day"
-						labelHidden
-						class="w-40 text-sm"
-						options={draft.months.map((month, i) => ({
-							value: String(i + 1),
-							label: month.name || `Month ${i + 1}`
-						}))}
-						value={String(draft.leap.month)}
-						onValueChange={(v) => {
-							if (v) draft!.leap!.month = Number(v)
-						}}
-					/>
-				</div>
-			{/if}
+			<LeapRuleRows bind:rule={draft.leap} months={draft.months} />
 		</fieldset>
 
 		<fieldset class="space-y-2">
@@ -550,12 +532,14 @@
 			</button>
 		</fieldset>
 
-		{#if problems.length}
+		{#if shownProblems.length}
 			<ul class="text-error-600-400 list-disc space-y-0.5 pl-5 text-sm" role="alert">
-				{#each problems as problem (problem)}
+				{#each shownProblems as problem (problem)}
 					<li>{problem}</li>
 				{/each}
 			</ul>
+		{:else if problems.length}
+			<!-- Only leap-rule problems: the rows show their own. -->
 		{:else if stranded.length}
 			<div class="space-y-1" role="alert" data-lore-calendar-stranded>
 				<p class="text-error-600-400 text-sm font-semibold">

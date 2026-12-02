@@ -20,10 +20,11 @@ import {
 	formatDate,
 	type StoryDate
 } from "../sections/historyDates"
+import type { StoryCalendar } from "$lib/shared/lorebooks/storyDate"
 import {
-	dateProblem,
-	type StoryCalendar
-} from "$lib/shared/lorebooks/storyDate"
+	storyClockOfDraft,
+	storyDateFieldProblem
+} from "$lib/shared/lorebooks/storyDateField"
 import { momentKey } from "$lib/shared/lorebooks/loreRoute"
 import { tickAtRatio, type TimelineTick } from "../timelineStrip"
 import type { TimeItem } from "./storyTime"
@@ -33,9 +34,12 @@ export { momentKey }
 /** The moment an absent address means. */
 export const NOW_KEY = "now"
 
-/** What the bar says on the day nothing has been dated. */
+/**
+ * What the bar says while no entry, change or cast version is dated (the
+ * right end still names the story's present when a clock is set).
+ */
 export const MOMENT_EMPTY_LINE =
-	"Nothing is dated yet, date an entry and the story time fills in here"
+	"No entry is dated yet. Date one to step between dated moments here."
 
 /**
  * What the bar's track is for. It steps between the dates the book holds;
@@ -206,16 +210,12 @@ export function momentWords(key: string | null | undefined): string {
 }
 
 /**
- * What a save does while reading as of a date, said beside the moment.
- *
- * ⚠ The sentence names the CHOICE, never one outcome: at a moment a save is
- * either an amendment or a change to the base, and neither is the default.
- * The Save control is where it is made. "A change", not "the entry": the
- * moment bar stands under the Cast board too, where the subject is a member,
- * and under any scope added later.
+ * What a save does while reading as of a date 🚧, said beside the moment. One
+ * sentence for every subject under the bar: an entry's or a cast member's
+ * versions, and a history entry, whose Save control still names its own choice.
  */
 export const MOMENT_SAVE_SENTENCE =
-	"A change saved here can begin at this date, or change it everywhere."
+	"A save here changes what this date shows."
 
 /**
  * The date a drag onto the line lands on.
@@ -245,24 +245,18 @@ export interface DateParts {
  * The moment is not limited to the dates the book already holds: an
  * amendment filed "as of" a moment has to be able to land where nothing has
  * happened yet. The date is checked against the book's calendar (a month it
- * does not have is refused, never clamped), and a day needs a month, as it
- * does everywhere else a story date is written.
+ * does not have is refused, never clamped), and a day with no month is left
+ * out, as it is everywhere else a story date is typed.
  */
 export function goToDate(
 	parts: DateParts,
 	calendar: StoryCalendar | null | undefined
 ): { key: string; date: StoryDate } | { problem: string } {
-	const whole = (n: number | null) =>
-		typeof n === "number" && Number.isFinite(n) ? Math.trunc(n) : null
-	const year = whole(parts.year)
-	const month = whole(parts.month)
-	const day = whole(parts.day)
-	if (year === null) return { problem: "A date needs a year." }
-	if (day !== null && month === null)
-		return { problem: "A day needs a month." }
-	const date: StoryDate = { year, month, day: month === null ? null : day }
-	const problem = dateProblem(date, calendar)
-	if (problem) return { problem }
+	const draft = { ...parts, hour: null, minute: null }
+	const found = storyDateFieldProblem(draft, calendar, "year", "date")
+	if (found) return { problem: found.sentence }
+	const clock = storyClockOfDraft(draft, "date")!
+	const date: StoryDate = { year: clock.year, month: clock.month, day: clock.day }
 	return { key: momentKey(date), date }
 }
 

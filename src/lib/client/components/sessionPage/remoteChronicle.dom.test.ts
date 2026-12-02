@@ -23,6 +23,8 @@ const DECL = CORE_WIDGETS.find((w) => w.id === "chronicle")!
 
 const OWNER: ViewerV1 = { userId: 10, isAdmin: false, isGuest: false }
 const GUEST: ViewerV1 = { userId: 11, isAdmin: false, isGuest: true }
+/** An administrator in someone else's session: the host fills `isGuest` from the session's owner, so they are a guest. */
+const ADMIN_GUEST: ViewerV1 = { userId: 1, isAdmin: true, isGuest: true }
 
 const ANSWER: HistoryEntriesV1 = {
 	lorebookId: 4,
@@ -280,8 +282,92 @@ describe("core's remote Chronicle", () => {
 			await view.settle()
 			expect(
 				text(view.query(`${part("move-form")} ${part("alert")}`))
-			).toBe("Give the clock a year.")
+			).toBe("A date needs a year.")
 			expect(kinds(asked)).not.toContain("set-story-clock")
+		}
+	)
+
+	test(
+		"Move the clock…: Month is a combobox of the calendar's names when the clock carries them, else a number",
+		{ timeout: 120_000 },
+		async () => {
+			const MONTHS = ["Thaw", "Bloom", "Harvest"]
+			const named = await mountChronicle({
+				answer: { ...ANSWER, clock: { ...ANSWER.clock, months: MONTHS } }
+			})
+			await named.view.click(part("move"))
+			await named.view.settle()
+			const host = named.view.query(
+				`sp-combobox${part("field-input")}`
+			)
+			expect(host !== null).toBe(true)
+			expect(named.view.query(field("month")) === null).toBe(true)
+			const options = [...(host?.querySelectorAll("sp-option") ?? [])]
+			expect(options.map((o) => text(o))).toEqual(["No month", ...MONTHS])
+			expect(options.map((o) => o.getAttribute("value"))).toEqual([
+				"",
+				"1",
+				"2",
+				"3"
+			])
+
+			const plain = await mountChronicle()
+			await plain.view.click(part("move"))
+			await plain.view.settle()
+			expect(plain.view.query(`sp-combobox${part("field-input")}`) === null).toBe(true)
+			expect(
+				plain.view.query<HTMLInputElement>(field("month"))?.getAttribute("type")
+			).toBe("number")
+		}
+	)
+
+	test(
+		"Move the clock…: the month picked in the combobox is sent with the year",
+		{ timeout: 120_000 },
+		async () => {
+			const { view, asked } = await mountChronicle({
+				answer: {
+					...ANSWER,
+					clock: { ...ANSWER.clock, months: ["Thaw", "Bloom", "Harvest"] }
+				}
+			})
+			await view.click(part("move"))
+			await view.settle()
+			// The combobox's `change` event is dispatched directly: the widget listens for it.
+			view
+				.query(`sp-combobox${part("field-input")}`)
+				?.dispatchEvent(
+					new CustomEvent("change", { detail: { value: "2" }, bubbles: true })
+				)
+			await view.settle()
+			await view.input(field("year"), "413")
+			await view.click(part("save"))
+			await view.settle()
+			// The form starts from the clock's own day (5), which rides along.
+			expect(
+				asked.filter((a) => a.kind === "set-story-clock").at(-1)
+			).toEqual({
+				kind: "set-story-clock",
+				params: { to: { year: 413, month: 2, day: 5 } }
+			})
+		}
+	)
+
+	test(
+		"Move the clock…: Day waits for a month, Minute for an hour",
+		{ timeout: 120_000 },
+		async () => {
+			const { view } = await mountChronicle({ answer: BEHIND })
+			await view.click(part("move"))
+			await view.settle()
+			expect(view.query(field("year")) !== null).toBe(true)
+			expect(view.query(field("day")) === null).toBe(true)
+			expect(view.query(field("minute")) === null).toBe(true)
+			await view.input(field("month"), "2")
+			await view.input(field("hour"), "9")
+			await view.settle()
+			expect(view.query(field("day")) !== null).toBe(true)
+			expect(view.query(field("minute")) !== null).toBe(true)
 		}
 	)
 
@@ -302,8 +388,10 @@ describe("core's remote Chronicle", () => {
 				"extend"
 			])
 				expect(view.query(part(name)), name).toBeNull()
-			// Opening the lorebook is reading, and stays.
-			expect(view.query(part("open"))).not.toBeNull()
+			// The notes are the owner's: no opener (Open in lorebook, a scene's, an Earlier entry's) is a button.
+			expect(view.query(part("open"))).toBeNull()
+			expect(view.query(`button${part("scene-open")}`)).toBeNull()
+			expect(view.query(`button${part("earlier-entry")}`)).toBeNull()
 
 			const notOwner = await mountChronicle({
 				answer: {
@@ -321,6 +409,32 @@ describe("core's remote Chronicle", () => {
 			)
 			expect(notOwner.view.query(part("now"))).toBeNull()
 			expect(notOwner.view.query(part("move"))).toBeNull()
+		}
+	)
+
+	test(
+		"the four openers: the owner presses them, a guest and an administrator guest read the same text without them",
+		{ timeout: 120_000 },
+		async () => {
+			const timeless: HistoryEntriesV1 = { ...ANSWER, current: null }
+			const owner = await mountChronicle()
+			expect(owner.view.query(part("open"))).not.toBeNull()
+			expect(owner.view.query(`button${part("scene-open")}`)).not.toBeNull()
+			const ownerTimeless = await mountChronicle({ answer: timeless })
+			expect(ownerTimeless.view.query(part("open"))).not.toBeNull()
+			for (const viewer of [GUEST, ADMIN_GUEST]) {
+				const a = await mountChronicle({ viewer })
+				const b = await mountChronicle({ viewer, answer: timeless })
+				for (const { view } of [a, b]) {
+					expect(view.query(part("open"))).toBeNull()
+					expect(view.query(`button${part("scene-open")}`)).toBeNull()
+					expect(view.query(`button${part("earlier-entry")}`)).toBeNull()
+				}
+				// The text the openers carried stays.
+				expect(text(a.view.query(part("scene-open")))).toMatch(/challenge/)
+				expect(a.view.query(part("scene-open"))?.tagName).toBe("SPAN")
+				expect(a.asked.map((x) => x.kind)).not.toContain("open-lore")
+			}
 		}
 	)
 
@@ -488,6 +602,103 @@ describe("core's remote Chronicle", () => {
 			expect(none.view.query(part("empty")) === null).toBe(true)
 			expect(text(none.view.query(part("root")))).toBe("")
 			expect(none.view.query(part("clock")) === null).toBe(true)
+		}
+	)
+})
+
+describe("🚧 a lorebook with no timeline", () => {
+	const NO_PRESENT: HistoryEntriesV1["clock"] = {
+		present: null,
+		label: "",
+		own: false,
+		linePresent: null,
+		linePresentLabel: "",
+		behind: false
+	}
+	const TIMELESS: HistoryEntriesV1 = {
+		...ANSWER,
+		timeline: false,
+		current: null,
+		scenes: [],
+		earlier: [],
+		earlierTotal: 0,
+		clock: NO_PRESENT,
+		unfiledDays: [
+			{
+				date: null,
+				label: "",
+				scenes: [ANSWER.scenes[0]!, ANSWER.scenes[1]!]
+			}
+		]
+	}
+
+	test(
+		"the owner reads one list of scenes and a note: no clock, Now, Not yet compiled or Earlier",
+		{ timeout: 120_000 },
+		async () => {
+			const { view, asked } = await mountChronicle({ answer: TIMELESS })
+			expect(view.refused).toEqual([])
+			for (const name of ["clock", "now", "unfiled", "earlier"])
+				expect(view.query(part(name)) === null, name).toBe(true)
+			expect(text(view.query(part("note")))).toBe(
+				"This lorebook keeps no timeline, so there are no story dates here."
+			)
+			const scenes = view.query(part("scenes"))!
+			expect(scenes === null).toBe(false)
+			expect(scenes.querySelectorAll(part("scene")).length).toBe(2)
+			await view.click(part("open"))
+			await view.settle()
+			expect(asked.filter((a) => a.kind === "open-lore")).toEqual([
+				{
+					kind: "open-lore",
+					params: { lorebookId: 4, scope: "scenes" }
+				}
+			])
+		}
+	)
+
+	test(
+		"a guest is told the scenes are the lorebook owner's to read",
+		{ timeout: 120_000 },
+		async () => {
+			const { view } = await mountChronicle({
+				viewer: GUEST,
+				answer: {
+					...TIMELESS,
+					ownerOnly: true,
+					scenes: [],
+					unfiledDays: undefined
+				}
+			})
+			expect(view.query(part("clock")) === null).toBe(true)
+			expect(view.queryAll(part("note")).map((n) => text(n))).toContain(
+				"This session's scenes are its lorebook owner's to read."
+			)
+		}
+	)
+
+	test(
+		"flipping the switch redraws on the next story:moved, both ways",
+		{ timeout: 120_000 },
+		async () => {
+			let timeline = true
+			const { view } = await mountChronicle({
+				answer: () => (timeline ? ANSWER : TIMELESS)
+			})
+			expect(view.query(part("clock")) === null).toBe(false)
+			const flip = async (to: boolean) => {
+				timeline = to
+				await view.event({ kind: "story:moved" })
+				await new Promise((r) => setTimeout(r, 300))
+				await view.settle()
+			}
+			await flip(false)
+			expect(view.query(part("clock")) === null).toBe(true)
+			expect(text(view.query(part("note")))).toBe(
+				"This lorebook keeps no timeline, so there are no story dates here."
+			)
+			await flip(true)
+			expect(view.query(part("clock")) === null).toBe(false)
 		}
 	)
 })

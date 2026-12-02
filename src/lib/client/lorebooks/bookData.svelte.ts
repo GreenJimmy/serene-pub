@@ -45,10 +45,28 @@ export interface BookData {
 	readonly bookAccess: BookAccess
 	/** `bookAccess !== "owner"`: hide or disable every write verb. */
 	readonly readOnly: boolean
+	/**
+	 * 🚧 The open book's **Timeline** switch (notes over a lorebook answer with
+	 * their lorebook's, as the list carries it); true when not known. Every
+	 * time control reads this, never the row.
+	 */
+	readonly timelineEnabled: boolean
+	/** The session whose own notes the open book is, or null when it is not a session's notes. */
+	readonly sessionId: number | null
+	/**
+	 * The sessions that read the open book, newest first (the list row's
+	 * `readBy`): a session's own notes are read by that session, open or not.
+	 */
+	readonly readBy: readonly { id: number; name: string | null }[]
 	/** The open book's name, or null when it is not known. */
 	readonly bookName: string | null
 	/** Whose book it is, by name — null when it is the reader's own or not known. */
 	readonly ownerName: string | null
+	/**
+	 * What the open book comes with, in the line its header says: the primer row's sentence or the
+	 * provided book's "Comes with …" for a live provided lorebook; null for any other book.
+	 */
+	readonly providedLine: string | null
 	/**
 	 * The book's entries by entry type, on the line being read and as of the
 	 * moment — the shell's one resolver's rows (amended names, dated
@@ -133,6 +151,35 @@ export function bookReadOnly(): { readonly value: boolean } {
 }
 
 /**
+ * The sessions that read the open book (`readBy`) — empty outside the
+ * workspace. Call during init; the answer is a getter.
+ */
+export function bookReaders(): {
+	readonly value: readonly { id: number; name: string | null }[]
+} {
+	const data = getContext<BookData | undefined>(KEY)
+	return {
+		get value() {
+			return data?.readBy ?? []
+		}
+	}
+}
+
+/**
+ * Whether the open book keeps a timeline — true outside the workspace (a
+ * component mounted alone, or in a session page). Call during init; the
+ * answer is a getter, so read it inside a `$derived`.
+ */
+export function bookTimeline(): { readonly value: boolean } {
+	const data = getContext<BookData | undefined>(KEY)
+	return {
+		get value() {
+			return data?.timelineEnabled ?? true
+		}
+	}
+}
+
+/**
  * The context map that provides `data`, for `mount(Lens, { context })` — a
  * test mounting one lens without the workspace.
  */
@@ -159,8 +206,12 @@ export function staticBookData(
 		drawnRulesLists: Sockets.Entries.Types.Response["types"][number][]
 		library: BookLibrary | null
 		bookAccess: BookAccess
+		timelineEnabled: boolean
+		sessionId: number | null
+		readBy: { id: number; name: string | null }[]
 		bookName: string | null
 		ownerName: string | null
+		providedLine: string | null
 	}>,
 	verbs: Partial<Pick<BookData, "refreshScenes" | "refreshCast" | "refreshRows">> = {}
 ): BookData {
@@ -174,11 +225,23 @@ export function staticBookData(
 		get readOnly() {
 			return (values().bookAccess ?? "owner") !== "owner"
 		},
+		get timelineEnabled() {
+			return values().timelineEnabled ?? true
+		},
+		get sessionId() {
+			return values().sessionId ?? null
+		},
+		get readBy() {
+			return values().readBy ?? []
+		},
 		get bookName() {
 			return values().bookName ?? null
 		},
 		get ownerName() {
 			return values().ownerName ?? null
+		},
+		get providedLine() {
+			return values().providedLine ?? null
 		},
 		get rows() {
 			return values().rows ?? values().rawRows ?? {}

@@ -58,6 +58,7 @@ import { MAIN_LINE } from "$lib/shared/lorebooks/lineReading"
 import { dayOnly } from "$lib/shared/lorebooks/storyDate"
 
 import { clockOf } from "$lib/server/state/storyTime"
+import { timelineOf } from "$lib/server/lorebooks/timeline"
 import { BOOK_DEFAULT_RULES } from "$lib/shared/rulesets/rulesOffer"
 
 export async function buildLorebookExportData(
@@ -107,7 +108,11 @@ export async function buildLorebookExportData(
 				)
 			)
 			.orderBy(asc(schema.lorebookEntries.id))
-	).map((row) => toEntryRow(row))
+	).map((row) => ({
+		...toEntryRow(row),
+		// The entry's *not common knowledge* mark travels in its file bag.
+		...(row.notCommonKnowledge ? { notCommonKnowledge: true } : {})
+	}))
 	const historyEntries = entriesOfType(entries, HISTORY_TYPE_ID)
 
 	// All default to true — matches the original always-include-everything
@@ -262,7 +267,7 @@ export async function buildLorebookExportData(
 	// relationships below can reference one.
 	// 🚧 §0-B / ★4b: a scene not yet compiled (no history entry) still goes
 	// out, nested under the history entry of its day when the book has one,
-	// else under a dated, empty entry the document carries for it (nothing is
+	// else under an empty entry the document carries for it (dated that day, or carrying no date for an undated scene) (nothing is
 	// written to the book). The name is the display name, written frozen.
 	const { sceneDisplayNames } = await import("$lib/server/scenes/liveScenes")
 	const shownSceneNames = await sceneDisplayNames(db, lorebook.scenes)
@@ -296,7 +301,7 @@ export async function buildLorebookExportData(
 			filedUnder.set(scene.id, filedByRule)
 			continue
 		}
-		const dayKey = `${year ?? 1}-${year != null ? month : 1}-${year != null ? day : 1}`
+		const dayKey = year != null ? `${year}-${month}-${day}` : "undated"
 		let syntheticId = dayEntries.get(dayKey)
 		if (syntheticId === undefined) {
 			syntheticId = -(syntheticEntries.length + 1)
@@ -306,9 +311,8 @@ export async function buildLorebookExportData(
 				lorebookId: lorebook.id,
 				keys: [],
 				content: "",
-				year: year ?? 1,
-				month: year != null ? month : 1,
-				day: year != null ? day : 1,
+				// An undated scene's entry carries no year, month or day.
+				...(year != null ? { year, month, day } : {}),
 				position: syntheticPosition++
 			} as any)
 			syntheticEntries.push(
@@ -444,8 +448,11 @@ export async function buildLorebookExportData(
 			const isOwnedOrUnbound =
 				!node.characterId || node.character?.userId === userId
 			const own = baseOfMember.get(node.id)
+			// A card-less member's node name is its base version's name (the
+			// row holds its shown name); a carded member's stays the row's.
 			const stated = {
 				...node,
+				name: own?.name ?? node.name,
 				nodeState: own?.nodeState ?? ("active" as const),
 				nodeVisibility: own?.nodeVisibility ?? ("normal" as const)
 			}
@@ -543,6 +550,20 @@ export async function buildLorebookExportData(
 						? { rulesetVersion: lorebook.rulesetVersion }
 						: {})
 				}
+			}
+		} as typeof specBookWithGraph
+	}
+
+	// 🚧 The Timeline switch (additive optional key, no format bump): written
+	// only when off, so a timelined book exports the bytes it always did; a file
+	// without it imports as on.
+	if (!timelineOf(lorebook)) {
+		const ext = (specBookWithGraph as any).extensions ?? {}
+		specBookWithGraph = {
+			...specBookWithGraph,
+			extensions: {
+				...ext,
+				serenepub: { ...ext.serenepub, timelineEnabled: false }
 			}
 		} as typeof specBookWithGraph
 	}

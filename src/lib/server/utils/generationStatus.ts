@@ -1,3 +1,4 @@
+import { ADMINISTRATOR_SUGGESTION } from "./administratorSuggestion"
 import { db } from "$lib/server/db"
 import * as schema from "$lib/server/db/schema"
 import {
@@ -14,6 +15,11 @@ import {
 	ComposedError,
 	type ConnectionIdentity
 } from "$lib/server/connections/visibility"
+import {
+	plainReplyFailure,
+	plainReplySentence
+} from "$lib/server/pipelines/runtime/haltExplanation"
+import { peopleSentenceOf } from "$lib/server/pipelines/runtime/host.types"
 import type { StatusText } from "@serene-pub/sdk"
 import {
 	clearNotifications,
@@ -30,18 +36,74 @@ import {
  *
  * The axis is administrator-vs-everyone, not owner-vs-guest: under the 0.6
  * ruling a non-admin owner has no more relationship to the instance's compute
- * than a guest does, so this is what BOTH of them read. It used to say "ask the
- * session owner to check their connection settings", which was the old axis and
- * is now wrong advice as well as a leak — a non-admin owner has no connection
- * settings to check.
+ * than a guest does, so this is what BOTH of them read. It never sends a member
+ * to connection settings, because a non-admin owner has none to check.
  */
-const OPAQUE_GENERATION_ERROR_MESSAGE =
-	"Generation failed — the service reported an error. An administrator can " +
-	"see the details."
+const OPAQUE_GENERATION_SENTENCE = "Generation failed — the service reported an error."
+const OPAQUE_GENERATION_ERROR_MESSAGE = `${OPAQUE_GENERATION_SENTENCE} ${ADMINISTRATOR_SUGGESTION}`
+
+/**
+ * The sentence for a model server that could not be reached at all, and the two
+ * full texts a row carries for it: everyone who is not an administrator reads
+ * the first (it names no connection, address or Admin page), an administrator
+ * reads the second, which points at Admin › Connections. Neither carries the
+ * service's own words.
+ */
+export const UNREACHABLE_SENTENCE = "Could not reach the model. It may not be running."
+export const UNREACHABLE_MEMBER_MESSAGE = `${UNREACHABLE_SENTENCE} Let whoever runs this pub know.`
+export const UNREACHABLE_ADMIN_MESSAGE = `${UNREACHABLE_SENTENCE} Check its connection in Admin › Connections.`
+
+/** Codes that mean no server answered: nothing is listening, or nothing is routable. */
+const UNREACHABLE_CODES = new Set([
+	"ECONNREFUSED",
+	"ENOTFOUND",
+	"EHOSTUNREACH",
+	"ENETUNREACH",
+	"EAI_AGAIN",
+	"UND_ERR_CONNECT_TIMEOUT"
+])
+
+const UNREACHABLE_TEXT = /\b(ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN)\b/
+
+/**
+ * Whether an error says the model server could not be reached. Reads the error
+ * and its `cause` chain (four levels at most). A code in the unreachable set is
+ * a yes; any other network code (a reset, a dropped socket) is a no, because the
+ * server answered and then went away. With no code anywhere, a message that is
+ * exactly `fetch failed` or that names an unreachable code is a yes. Never throws.
+ */
+export function isUnreachableError(err: unknown): boolean {
+	try {
+		const levels: unknown[] = []
+		let at: unknown = err
+		for (let i = 0; i < 4 && at != null; i++) {
+			levels.push(at)
+			at = (at as { cause?: unknown }).cause
+		}
+		let otherCode = false
+		for (const level of levels) {
+			const code = (level as { code?: unknown }).code
+			if (typeof code !== "string") continue
+			if (UNREACHABLE_CODES.has(code)) return true
+			otherCode = true
+		}
+		if (otherCode) return false
+		for (const level of levels) {
+			const message = (level as { message?: unknown }).message
+			if (typeof message !== "string") continue
+			if (message.trim().toLowerCase() === "fetch failed") return true
+			if (UNREACHABLE_TEXT.test(message)) return true
+		}
+		return false
+	} catch {
+		return false
+	}
+}
 
 export function friendlyErrorFromUnknown(err: unknown): {
 	message: string
 	code?: string
+	unreachable?: true
 } {
 	// A failed query's message is its SQL and the values it wrote — the
 	// reply's own text among them. The row says the plain sentence and keeps
@@ -64,7 +126,11 @@ export function friendlyErrorFromUnknown(err: unknown): {
 		raw && raw !== "[object Object]"
 			? raw
 			: "Generation failed for an unknown reason."
-	return { message, code: code ? String(code) : undefined }
+	return {
+		message,
+		code: code ? String(code) : undefined,
+		...(isUnreachableError(err) ? { unreachable: true as const } : {})
+	}
 }
 
 /**
@@ -146,6 +212,10 @@ export async function persistGenerationStatus(
  * written; anything else came back from a service and is moved into the field.
  * Unmarked therefore degrades to a duller sentence, never to a leak — see
  * `ComposedError`.
+ *
+ * A non-composed error that says the model server could not be reached is the
+ * one exception: it is said in plain words (`UNREACHABLE_*`), carries no
+ * `connection` and no code, and the service's text is only in the server log.
  */
 export async function persistGenerationErrorRow(
 	socketIo: any,
@@ -178,25 +248,65 @@ export async function persistGenerationErrorRow(
 	console.error("[generationStatus] generation failed:", err)
 
 	const composed = err instanceof ComposedError
+	// A composed sentence is the row's text only when its raise site marked it
+	// for people; every other composed sentence (dispatch, capability, loadout
+	// wording) names model plumbing, so the row says the plain sentence and the
+	// composed words ride in `connection.detail`, which only an administrator
+	// receives.
+	const people = composed ? peopleSentenceOf(err) : undefined
+	const forPeopleRow = people !== undefined
+	// A marked error whose words are not the sentence for people (its message is
+	// an administrator's detail) shows the sentence, and its words ride in the detail.
+	const sentenceIsMessage = composed && people === err.message
 	// `detail` is free text too, and an administrator reads it on the row: a
 	// failed query in it becomes the plain sentence like everywhere else.
-	const connection: ConnectionIdentity | undefined = composed
-		? err.connection && typeof err.connection.detail === "string"
-			? { ...err.connection, detail: withoutQueryText(err.connection.detail) }
-			: err.connection
+	const unreachable = !composed && raw.unreachable === true
+	const connection: ConnectionIdentity | undefined = unreachable
+		? undefined
+		: composed
+		? sentenceIsMessage
+			? err.connection && typeof err.connection.detail === "string"
+				? { ...err.connection, detail: withoutQueryText(err.connection.detail) }
+				: err.connection
+			: {
+					...err.connection,
+					detail: [err.message, err.connection?.detail]
+						.filter((t): t is string => typeof t === "string" && t !== "")
+						.map(withoutQueryText)
+						.join("\n")
+				}
 		: { detail: raw.message }
 
 	// The code goes with the message it was extracted from, and only when that
-	// message is ours. `friendlyErrorFromUnknown` reads any three-digit run as a
-	// status, so on `http://192.168.1.5:5001/…` it returns "192" — an octet of a
-	// private address, not an HTTP status, and no more shareable than the
-	// sentence it came out of. An administrator reads it inside `detail` below,
-	// where the whole service message is.
+	// message is ours and for people. `friendlyErrorFromUnknown` reads any
+	// three-digit run as a status, so on `http://192.168.1.5:5001/…` it returns
+	// "192" — an octet of a private address, not an HTTP status, and no more
+	// shareable than the sentence it came out of. An administrator reads it
+	// inside `detail` below, where the whole service message is.
 	const error = {
-		message: composed ? raw.message : OPAQUE_GENERATION_ERROR_MESSAGE,
-		...(composed && raw.code ? { code: raw.code } : {}),
+		message: unreachable
+			? UNREACHABLE_MEMBER_MESSAGE
+			: forPeopleRow
+				? sentenceIsMessage
+					? raw.message
+					: people
+				: composed
+					? plainReplyFailure()
+					: OPAQUE_GENERATION_ERROR_MESSAGE,
+		...(sentenceIsMessage && raw.code ? { code: raw.code } : {}),
 		...(connection ? { connection } : {})
 	}
+	// The stored message is one text for every reader; a message that ends with
+	// the suggestion to ask an administrator also carries the sentence without
+	// it, which an administrator is shown instead (`withoutAdministratorSuggestion`).
+	const plainMessage = unreachable
+		? UNREACHABLE_ADMIN_MESSAGE
+		: error.message === plainReplyFailure()
+			? plainReplySentence()
+			: error.message === OPAQUE_GENERATION_ERROR_MESSAGE
+				? OPAQUE_GENERATION_SENTENCE
+				: undefined
+	const stored = plainMessage ? { ...error, plainMessage } : error
 
 	const [updated] = await updateLegacyWhere(
 		db,
@@ -211,13 +321,13 @@ export async function persistGenerationErrorRow(
 			isGenerating: false,
 			generationStatus: null,
 			queueItemId: null,
-			error
+			error: stored
 		}
 	)
-	// One payload for everybody now, where there used to be two. The difference
-	// between what an administrator and a guest receive is made by the walk
-	// inside `broadcastToSessionUsers`, per recipient — which is the same rule,
-	// in the same place, as every other emit on the server.
+	// One payload for everybody. The difference between what an administrator
+	// and a guest receive is made by the walk inside `broadcastToSessionUsers`,
+	// per recipient — the same rule, in the same place, as every other emit on
+	// the server.
 	if (updated && socketIo) {
 		await broadcastToSessionUsers(socketIo, sessionId, "sessionMessage", {
 			sessionMessage: updated
@@ -279,7 +389,8 @@ export async function persistGenerationErrorRow(
 			userId,
 			sessionId,
 			generatingMessageId,
-			error.message
+			error.message,
+			plainMessage
 		)
 }
 
@@ -305,7 +416,8 @@ async function raiseReplyFailed(
 	userId: number,
 	sessionId: number,
 	messageId: number,
-	message: string
+	message: string,
+	plainMessage?: string
 ): Promise<void> {
 	try {
 		const [session] = await db
@@ -313,7 +425,16 @@ async function raiseReplyFailed(
 			.from(schema.sessions)
 			.where(eq(schema.sessions.id, sessionId))
 			.limit(1)
-		const text = message.trim()
+		// The notification is raised for the presser: an administrator is told the
+		// sentence without the suggestion to ask one.
+		const [presser] = plainMessage
+			? await db
+					.select({ isAdmin: schema.users.isAdmin })
+					.from(schema.users)
+					.where(eq(schema.users.id, userId))
+					.limit(1)
+			: []
+		const text = (presser?.isAdmin && plainMessage ? plainMessage : message).trim()
 		const errorText =
 			text.length > REPLY_FAILED_ERROR_MAX
 				? `${text.slice(0, REPLY_FAILED_ERROR_MAX - 1).trimEnd()}…`

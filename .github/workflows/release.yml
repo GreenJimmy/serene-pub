@@ -52,6 +52,36 @@ jobs:
                   REF_NAME: ${{ github.ref_name }}
               run: node scripts/release-meta.mjs classify "$REF_NAME"
 
+            # The SDK's packages are published by the SDK repo's own workflow,
+            # usually from a tag pushed at the same moment as this one, and
+            # that publish takes minutes. Every job below needs this one and
+            # installs the SDK from npm at package.json's exact pins, so wait
+            # here until each pinned version is on the registry: an install
+            # that runs first fails on a version npm does not list yet.
+            - name: Wait for the pinned SDK packages on npm
+              run: |
+                  pins=$(node -e '
+                    const p = require("./package.json")
+                    const all = { ...p.dependencies, ...p.devDependencies, ...p.optionalDependencies }
+                    for (const [name, version] of Object.entries(all))
+                      if (name.startsWith("@serene-pub/") && /^\d/.test(version)) console.log(name + "@" + version)
+                  ')
+                  [ -n "$pins" ] || { echo "No pinned @serene-pub packages."; exit 0; }
+                  deadline=$(( $(date +%s) + 1200 ))
+                  while :; do
+                    missing=
+                    for pin in $pins; do
+                      npm view "$pin" version --silent >/dev/null 2>&1 || missing="$missing $pin"
+                    done
+                    [ -z "$missing" ] && { echo "All pinned SDK packages are on npm."; break; }
+                    if [ "$(date +%s)" -ge "$deadline" ]; then
+                      echo "::error::Not on npm after 20 minutes:$missing"
+                      exit 1
+                    fi
+                    echo "Waiting for:$missing"
+                    sleep 20
+                  done
+
             # One version source: package.json, baked into the launcher as
             # main.version. The updater refuses a release whose payload
             # version differs from its tag (READY.json), so a release tag that
@@ -423,6 +453,30 @@ jobs:
                     exit 1
                   fi
                   "$NODE_BIN" scripts/onnx-smoke.mjs "$PAYLOAD" --target "$TARGET"
+
+            # Starts the bundle's own server with the bundle's own Node on a
+            # small 0.5 (Postgres 16) database in a temp data folder and
+            # checks the first start converts it to Postgres 18
+            # (scripts/smoke-engine-conversion.mjs; the fixture is read from
+            # this checkout). Catches a prune that left the old engine or its
+            # pg_dump without a file the converter loads. Needs no network.
+            # Before signing: it writes nothing into the payload and checks
+            # the payload's file list is unchanged.
+            - name: Smoke-test the database engine conversion in the bundle
+              shell: bash
+              run: |
+                  if [ "$RUNNER_OS" = "macOS" ]; then
+                    PAYLOAD="$(ls -d dist/serene-pub-*-"$TARGET"/serene-pub/"Serene Pub.app"/Contents/Resources/app | head -1)"
+                  else
+                    PAYLOAD="$(ls -d dist/serene-pub-*-"$TARGET"/serene-pub/app | head -1)"
+                  fi
+                  NODE_BIN="$PAYLOAD/node"
+                  if [ "$RUNNER_OS" = "Windows" ]; then NODE_BIN="$PAYLOAD/node.exe"; fi
+                  if [ -z "$PAYLOAD" ] || [ ! -x "$NODE_BIN" ]; then
+                    echo "::error::no bundled Node at '$NODE_BIN' (scripts/dist-layout.js)"
+                    exit 1
+                  fi
+                  "$NODE_BIN" scripts/smoke-engine-conversion.mjs "$PAYLOAD"
 
             # Ad-hoc signature over the finished bundle — after the payload is
             # complete, before zipping; nothing may touch the .app after this.

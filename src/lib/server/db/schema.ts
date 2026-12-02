@@ -6,6 +6,7 @@ import { relations, sql } from "drizzle-orm"
 import { PromptFormats } from "../../shared/constants/PromptFormats"
 import type { ShownSprite } from "../../shared/sprites"
 import type { RetoldFlags } from "../../shared/lorebooks/retold"
+import type { KnowledgeKind } from "../../shared/lorebooks/knowledgeKinds"
 import type { CharacterTimbreInput } from "../../shared/characters/timbre"
 import type { CharacterLikenessInput } from "../../shared/characters/likeness"
 import type { RenderMode } from "../../shared/constants/completionTemplates"
@@ -1393,6 +1394,17 @@ export const lorebooks = pgTable(
 		 * of days and there is still one comparator.
 		 */
 		storyCalendar: json("story_calendar").$type<StoryCalendar | null>(),
+		/**
+		 * 🚧 The book's **Timeline** switch (owner, 2026-11-14). On: dates on
+		 * entries, dated changes, history entries, the calendar and the story
+		 * clock work as `docs/lorebook-time.md` says. Off: the book is read as
+		 * it stands now, written undated, and its story time does not move;
+		 * nothing dated is deleted, so switching on brings it all back. Lines
+		 * are not part of it. Read only through `lorebooks/timeline.ts`.
+		 * `lorebooks/timelinePass.ts` sets it once for existing books from what
+		 * they store.
+		 */
+		timelineEnabled: boolean("timeline_enabled").notNull().default(true),
 		/** Main's clock. A branch's is on `lorebook_branches`. */
 		/**
 		 * The story's clock — where the story currently stands on this line
@@ -1583,6 +1595,34 @@ export const lorebookBindings = pgTable(
 		characterId: integer("character_id").references(() => characters.id, {
 			onDelete: "set null"
 		}),
+		/**
+		 * 🚧 The **cast member lock**: while true no run changes this member's
+		 * words, durable sheet or art; read only through
+		 * `castMemberLockedAgainstRuns` (`shared/lorebooks/runLocks.ts`).
+		 */
+		castMemberLock: boolean("cast_member_lock").notNull().default(false),
+		/**
+		 * The person who made this cast member (a guest naming their seat, the
+		 * owner adding one by hand or for someone, a copy's or an import's
+		 * maker); null when a run or a plugin made it, or for a member stored
+		 * before the column. Not the book's owner.
+		 */
+		createdBy: integer("created_by").references(() => users.id, {
+			onDelete: "set null"
+		}),
+		/**
+		 * The shared card a guest's copy was made from (`copySharedCard`), set
+		 * only there. Read only to refuse a second copy and to hide the offer.
+		 * Not `character_id` (the member is card-less; this is no link). Never
+		 * read for content, never joined to show the sharer anything, never
+		 * read by a client: the cast rows the lorebook events send carry null
+		 * (`castMemberRowsOf`). Null for every other member, and for copies made
+		 * before the column (not back-filled).
+		 */
+		copiedFromCharacterId: integer("copied_from_character_id").references(
+			() => characters.id,
+			{ onDelete: "set null" }
+		),
 		// ⚠ No `persona_id`: a persona is a character, so a persona binding IS
 		// a character binding and `character_id` is the only bound arc.
 		// The member's **cast tag**, `{{char:N}}` — the one spelling every
@@ -2593,6 +2633,20 @@ export const sessions = pgTable(
 			.notNull()
 			.default(0),
 		/**
+		 * 🚧 Runs per routine group since the last interaction, by routine group
+		 * key — what a routine group's run limit counts (RG2).
+		 */
+		routineGroupRuns: jsonb("routine_group_runs")
+			.$type<Record<string, number>>()
+			.notNull()
+			.default({}),
+		/**
+		 * 🚧 Keep running while nobody is playing — null is off; n ≥ 1 runs
+		 * routines on the system clock for at most n minutes after the last
+		 * interaction (RN2).
+		 */
+		idleRunMinutes: integer("idle_run_minutes"),
+		/**
 		 * 🚧 Whether this session reads its **world attributes** — the stats
 		 * its lorebook and cast members bring (sheets on them, and every slot
 		 * the world's timeline holds values for). On by default: a world's
@@ -2709,6 +2763,15 @@ export const sessions = pgTable(
 		turnTally: jsonb("turn_tally").$type<Record<string, unknown>>(),
 		laneReads: jsonb("lane_reads").$type<Record<string, Record<string, number>>>(),
 		rulesetDecks: jsonb("ruleset_decks").$type<Record<string, Record<string, unknown>>>(),
+		/**
+		 * 🚧 The session's **turn order option** (programme 2.3, TC2): the key
+		 * of the registration on `core:event/turn-order-asked@1` this session
+		 * runs. NULL is the one marked `default`. Written at create, copied by
+		 * a branch, set by `setTurnOrderOption` (`sessions/settings.ts`), which
+		 * checks the key against the session's registrations on the event. A
+		 * key that does not resolve runs the default, and the run says so.
+		 */
+		turnOrderOption: text("turn_order_option"),
 		/**
 		 * 🚧 The session's **composer states** (owner ruling 2026-10-15):
 		 * which channel lanes' composers the genre closed, for whom, and what
@@ -2853,9 +2916,13 @@ export const sessions = pgTable(
 		 * at or before it is in the lorebook now. NULL: nothing is settled.
 		 * Moved forward only, by `settleThrough` (`sessions/settle.ts`), at a
 		 * generated write (one with `sources`) or a person's touch. Plain int,
-		 * no FK: the line outlives the row it names.
+		 * no FK: the line outlives the row it names. Every story lane is
+		 * settled through it and compaction folds through it; a lane can be
+		 * settled further, in `settledByLane`.
 		 */
 		settledMessageId: integer("settled_message_id"),
+		/** 🚧 ★ (cpl-D3, CP10 2026-11-21) Each story lane's settle point where it is ahead of `settledMessageId`, by story lane slug (`main`, `side`). NULL: no lane is ahead. Written only by `settleThrough`, only in a genre with more than one story lane; an entry at or below `settledMessageId` is dropped as it is written. */
+		settledByLane: jsonb("settled_by_lane").$type<Record<string, number>>(),
 		/**
 		 * 🚧 **Archived** (pr-6 R-k, ruled 2026-10-24): set when the owner
 		 * archives the session — read-only until reopened, which clears it.
@@ -3067,6 +3134,12 @@ export const sessionMessages = pgTable(
 			 * at the send; the turn order reads it as that seat's turn).
 			 */
 			speaker?: string
+			/**
+			 * When the row was last finished being written, completed or
+			 * stopped (ISO-8601). The message shows it when present, else
+			 * its creation time. Set only by `stampReplyWritten`.
+			 */
+			replyWrittenAt?: string
 		}>(), // JSON for extra info
 		isGenerating: boolean("is_generating").notNull().default(false), // 1 if processing, 0 otherwise
 		/**
@@ -3104,6 +3177,12 @@ export const sessionMessages = pgTable(
 		// only writer.
 		error: json("error").$type<{
 			message: string
+			/**
+			 * Set when `message` ends with the suggestion to ask an
+			 * administrator: the sentence without it, which an administrator is
+			 * shown in its place.
+			 */
+			plainMessage?: string
 			code?: string
 			connection?: ConnectionIdentity
 		} | null>(),
@@ -3194,7 +3273,19 @@ export const sessionMessages = pgTable(
 		),
 		index("session_messages_cast_member_idx")
 			.on(table.castMemberId)
-			.where(sql`${table.castMemberId} IS NOT NULL`)
+			.where(sql`${table.castMemberId} IS NOT NULL`),
+		// Paged reads, turn direction, the boundary watcher and RAG all filter
+		// by session and order by id with a limit (★P8, 2026-11-13).
+		index("session_messages_session_id_id_idx").on(
+			table.sessionId,
+			table.id
+		),
+		// The rows still generating — the boot's derelict-reply pass and the
+		// per-session "is anything running" reads. Tiny: almost every row is
+		// settled (★P8).
+		index("session_messages_generating_idx")
+			.on(table.sessionId)
+			.where(sql`${table.isGenerating}`)
 	]
 )
 
@@ -3344,6 +3435,8 @@ export const messages = pgTable(
 		// only writer.
 		error: json("error").$type<{
 			message: string
+			/** The message without its suggestion to ask an administrator, when it ends with one. */
+			plainMessage?: string
 			code?: string
 			connection?: ConnectionIdentity
 		} | null>(),
@@ -3388,7 +3481,9 @@ export const messages = pgTable(
 		index("messages_session_rewind_idx").on(t.sessionId, t.rewindOrdinal),
 		index("messages_cast_member_idx")
 			.on(t.castMemberId)
-			.where(sql`${t.castMemberId} IS NOT NULL`)
+			.where(sql`${t.castMemberId} IS NOT NULL`),
+		// Same paged-read shape as `session_messages` (★P8, 2026-11-13).
+		index("messages_session_id_id_idx").on(t.sessionId, t.id)
 	]
 )
 
@@ -3799,8 +3894,22 @@ export const variants = pgTable(
 		bytes: integer("bytes").notNull(),
 		/** Relative to the data dir. THE ONLY PLACE A PATH LIVES — never
 		 *  serialised to a non-admin client. Never spread this row into a
-		 *  response. */
-		path: text("path").notNull(),
+		 *  response.
+		 *
+		 *  NULL on a **same-as variant** and only there (the CHECK below): that
+		 *  row owns no bytes, so nothing may ever unlink a path through it. */
+		path: text("path"),
+		/**
+		 * 🚧 A **same-as variant** (★P10, 2026-11-13): this row's bytes ARE
+		 * that variant's — same file, same bytes on disk — so it carries the
+		 * source's id instead of a path of its own. Written when the source is
+		 * already its own thumbnail (a whole-frame WebP within the thumb edge),
+		 * so the next request finds a row instead of re-reading the source.
+		 * No FK, like `file_id`; `removeVariant` drops the same-as rows that
+		 * name a row it removes. ⚠ Not the display pointer
+		 * (`files.display_variant_id`, which picks a variant for the bare URL).
+		 */
+		sameAsVariantId: integer("same_as_variant_id"),
 		/** sha256 of THESE bytes. The ETag the route serves. */
 		hash: text("hash").notNull(),
 		width: integer("width"),
@@ -3839,6 +3948,13 @@ export const variants = pgTable(
 		check(
 			"variants_fidelity_check",
 			sql`${t.fidelity} IN ('full', 'reduced')`
+		),
+		// A row owns a path or names a source, never both, never neither: a
+		// same-as variant that owned a path would let a cull or a re-cut
+		// unlink the source's bytes ([C6]).
+		check(
+			"variants_same_as_check",
+			sql`(${t.path} IS NULL) = (${t.sameAsVariantId} IS NOT NULL)`
 		)
 	]
 )
@@ -4299,6 +4415,16 @@ export const systemSettings = pgTable(
 			.notNull()
 			.default(false),
 		/**
+		 * 🚧 **Turn off step time limits** (Admin › Diagnostics; owner 2026-11-15,
+		 * lane dbg-1): a diagnostic switch, off by default. While on, runs that
+		 * start pass `stepTimeLimitsOff` to the executor, which then applies no
+		 * step `timeoutMs` and no ceiling; Stop still ends every run. Limits
+		 * enforced inside a call stay on whatever this says: script and plugin
+		 * sandbox deadlines, tool hooks, the connection's idle watchdog. Read
+		 * only through `stepTimeLimitsOff()` (`pipelines/runtime/callTether.ts`).
+		 */
+		stepTimeLimitsOff: boolean("step_time_limits_off").notNull().default(false),
+		/**
 		 * Compile prompts through the pipeline instead of `PromptBuilder`.
 		 *
 		 * Off by default and deliberately so: the two paths are byte-identical
@@ -4446,7 +4572,31 @@ export const systemSettings = pgTable(
 		ggufListCache: jsonb("gguf_list_cache")
 			.notNull()
 			.default({})
-			.$type<Record<string, { text: string; fetchedAt: string }>>()
+			.$type<Record<string, { text: string; fetchedAt: string }>>(),
+		/**
+		 * 🚧 **Boot markers** (★P9, 2026-11-13): one key per one-off startup
+		 * task that has finished a clean run — marker key → when it was
+		 * written (ISO). The next boot skips that task and logs one line
+		 * saying so. Written and read only through `startup/bootMarkers.ts`;
+		 * a task that throws or reports a unit it left writes none. Clearing
+		 * a key re-runs its task on the next boot. ⚠ Not a setting: nobody
+		 * edits it, and no screen shows it.
+		 */
+		bootMarkers: jsonb("boot_markers")
+			.notNull()
+			.default({})
+			.$type<Record<string, string>>(),
+		/**
+		 * **The pub's owner slug**: the namespace every id an administrator
+		 * makes in the app starts with (`<owner>:genre/…`, `<owner>:spec/…`,
+		 * `<owner>:ruleset/…`). Null until the administrator states it the first
+		 * time something is made; no default and no boot pass stores one. Written
+		 * only by `writeOwnerSlug` in `server/admin/ownerSlug.ts`; read by the
+		 * five paths that mint an id under it and by the admin-only
+		 * `systemSettings:getOwnerSlug`. Never sent by `systemSettings:get`:
+		 * members never receive it. Changing it affects only new items.
+		 */
+		ownerSlug: text("owner_slug")
 	},
 	(t) => [
 		check(
@@ -4797,6 +4947,14 @@ export const scenes = pgTable(
 		 * renumbered. False: a person's own name, shown as stored.
 		 */
 		nameIsDefault: boolean("name_is_default").notNull().default(false),
+		/**
+		 * 🚧 The **scene lock**: a person switched it on; while true no run
+		 * writes, deletes or archives this scene (its summary, notes, name and
+		 * cast as runs write them); a person's hand edit, Apply and Take back
+		 * still do. The one reader is `sceneLockedAgainstRuns`
+		 * (`shared/lorebooks/runLocks.ts`).
+		 */
+		sceneLock: boolean("scene_lock").notNull().default(false),
 		// The IDs of sessionMessages included in this scene
 		selectedMessageIds: json("selected_message_ids")
 			.notNull()
@@ -5194,6 +5352,16 @@ export const narrativeRelationships = pgTable(
 		 */
 		reverseRelationshipType: text("reverse_relationship_type"),
 		/**
+		 * NULL for every ordinary row. Set only on a cast→entry row: such a
+		 * row is a **knowledge tie** (`was_told`, `knows`, `has_been_there`,
+		 * or `kept_from` for the opposite). A knowledge tie is left out of the
+		 * relationship graph, tie ranking, the ties in a prompt, the link hop,
+		 * lore links, the Timeline, embeddings and ruleset ties, and is carried
+		 * by export / import / copies. Its only writer is
+		 * `lorebooks/entryKnowledge.ts`.
+		 */
+		knowledgeKind: text("knowledge_kind").$type<KnowledgeKind>(),
+		/**
 		 * 🚧 **From the rules** (PLAN-rulesets-functions T2–T4, 2026-10-23):
 		 * the run (`pipeline_runs.run_id`, the SDK's own run id) whose ruleset
 		 * outlet last wrote this row as a **projection** — a held tie side's
@@ -5292,6 +5460,12 @@ export const narrativeRelationships = pgTable(
 		check(
 			"narrative_relationships_reverse_check",
 			sql`${table.reverseRelationshipType} IS NULL OR ${table.fromEntryId} IS NOT NULL OR ${table.toEntryId} IS NOT NULL`
+		),
+		// A knowledge tie runs from a cast binding to an entry, with a known kind
+		// and no reverse wording.
+		check(
+			"narrative_relationships_knowledge_check",
+			sql`${table.knowledgeKind} IS NULL OR (${table.knowledgeKind} IN ('was_told','knows','has_been_there','kept_from') AND ${table.fromNodeId} IS NOT NULL AND ${table.toEntryId} IS NOT NULL AND ${table.reverseRelationshipType} IS NULL)`
 		),
 		// One entry↔entry link per pair, relationship type, name, line and
 		// date (case aside). Two differently named doors between the same
@@ -6418,8 +6592,10 @@ export const pipelineConfigValues = pgTable(
  * to four different node definitions.
  *
  * The pool is `(node_definition_id, slot)`. Selection refuses across it, and
- * `created_for_spec_id` sorts the picker without ever refusing — the same split
- * `pipeline_context_templates` makes, for the same reason.
+ * `created_for_spec_id` sorts the picker AND narrows what a call offers
+ * (another pipeline's prompt is not offered unless in force or the call's
+ * default; `promptsOffered`), and the panel's and the form's writes refuse a
+ * prompt the call does not offer.
  *
  * ## Why `fields` is JSON
  *
@@ -6449,8 +6625,8 @@ export const pipelinePrompts = pgTable(
 		 */
 		slot: text("slot").notNull(),
 		/**
-		 * Where it was authored. GROUPING ONLY, never a permission — same
-		 * column, same rule, as `pipeline_context_templates`. `set null` rather
+		 * Where it was authored. Sorts the picker and narrows what a call offers
+		 * (`promptsOffered`); a write of one the call does not offer is refused. `set null` rather
 		 * than cascade: deleting a pipeline must not delete somebody's prompt.
 		 */
 		createdForSpecId: integer("created_for_spec_id").references(
@@ -7046,7 +7222,11 @@ export const pipelineRuns = pgTable(
 	(t) => [
 		index("pipeline_runs_session_idx").on(t.sessionId, t.id),
 		/** The tree a root run fathered — the inspector's "what did this ask" and the descendant count. */
-		index("pipeline_runs_root_idx").on(t.rootRunId)
+		index("pipeline_runs_root_idx").on(t.rootRunId),
+		// The admin overview's "last day of real runs" (★P8, 2026-11-13).
+		index("pipeline_runs_started_idx")
+			.on(t.startedAt)
+			.where(sql`NOT ${t.isPreview}`)
 	]
 )
 
@@ -7080,7 +7260,14 @@ export const pipelineRunNodes = pgTable(
 		tokens: integer("tokens"),
 		createdAt: timestamp("created_at").notNull().defaultNow()
 	},
-	(t) => [index("pipeline_run_nodes_run_idx").on(t.runId, t.seq)]
+	(t) => [
+		index("pipeline_run_nodes_run_idx").on(t.runId, t.seq),
+		// Which definitions failed lately — the jobs view's error read
+		// (★P8, 2026-11-13). Failed nodes only, so it stays small.
+		index("pipeline_run_nodes_err_definition_idx")
+			.on(t.definitionId)
+			.where(sql`${t.result} = 'err'`)
+	]
 )
 
 /**
@@ -7523,7 +7710,10 @@ export const pluginHookInvocations = pgTable(
 			t.pluginId,
 			t.finishedAt
 		),
-		index("plugin_hook_invocations_run_idx").on(t.runId)
+		index("plugin_hook_invocations_run_idx").on(t.runId),
+		// The unfiltered admin list and the retention prune both order or
+		// cut by `finished_at` alone (★P5, ★P8, 2026-11-13).
+		index("plugin_hook_invocations_finished_idx").on(t.finishedAt)
 	]
 )
 
@@ -8479,6 +8669,10 @@ export const registrations = pgTable(
 		minAge: integer("min_age"),
 		/** This layer switched off a lower layer's registration of `key`. */
 		dropped: boolean("dropped").notNull().default(false),
+		/** This layer marks the registration the one that runs by default on an event where one runs (`RegistrationDecl.default`, `RegistrationChange.default`); false says nothing. */
+		isDefault: boolean("is_default").notNull().default(false),
+		/** The routine group this routine belongs to (`RegistrationDecl.group`, `RegistrationChange.group`); null: a routine group of its own. */
+		groupKey: text("group_key"),
 		/**
 		 * Where the row came from (§11-1): `genre`, `preset`, `owner`, `admin`,
 		 * `package:<plugin id>`, `upgrade`. A projection re-syncs only the
@@ -8507,6 +8701,106 @@ export const registrations = pgTable(
 		check(
 			"registrations_mode_check",
 			sql`${t.mode} IS NULL OR ${t.mode} IN ('off', 'review', 'full')`
+		)
+	]
+)
+
+/**
+ * 🚧 **Routine groups** (RG1, RG2, RN1; 2026-11-20) — routines that share one
+ * cadence, one `when`, one stacking switch and one run limit, as rows with an
+ * origin.
+ *
+ * Three scopes like `registrations`:
+ *
+ *  · `genre` — the genre's declared groups; `scope_ref` is the genre id.
+ *  · `preset` — a preset's groups and changes; `scope_ref` is the preset id.
+ *  · `session` — the session's changes and the group's cadence state;
+ *    `scope_ref` is the session id.
+ *
+ * The same scope and origin columns as `registrations`. The one place it does
+ * not mirror them: a declaration and a change are told apart by `is_change`
+ * (a change may carry a cadence, so "a cadence is set" cannot mean "a
+ * declaration"). A declaration replaces the whole group; a change patches it
+ * and is ignored where no group of that key stands below. There is no
+ * `dropped`: a routine group cannot be dropped.
+ *
+ * writes: `pipelines/registrations/groupRows.ts` only.
+ */
+export const routineGroups = pgTable(
+	"routine_groups",
+	{
+		id: integer("id").primaryKey().generatedByDefaultAsIdentity(),
+		/** `genre`, `preset` or `session` — the check below is the whole rule. */
+		scopeKind: text("scope_kind").notNull(),
+		/** The genre id, or the preset's / session's id as text — half of the uniqueness rule. */
+		scopeRef: text("scope_ref").notNull(),
+		/** Set on a preset row, so deleting the preset takes its rows. */
+		presetId: integer("preset_id").references(() => sessionPresets.id, {
+			onDelete: "cascade"
+		}),
+		/** Set on a session row, so deleting the session takes its rows. */
+		sessionId: integer("session_id").references(() => sessions.id, {
+			onDelete: "cascade"
+		}),
+		/** The routine group's key; an administrator's genre-scope change is stored under `admin:<key>`. */
+		key: text("key").notNull(),
+		/** False: a `RoutineGroupDecl`; true: a `RoutineGroupChange` (every session-scope row is a change). */
+		isChange: boolean("is_change").notNull().default(false),
+		/**
+		 * The cadence's id: a declaration's cadence; on a preset change, the
+		 * cadence it replaces the group's with (only when set); on a session
+		 * row, the turn ↔ round swap (the registrations' session `trigger_ref`
+		 * rule).
+		 */
+		cadenceId: text("cadence_id"),
+		/** The cadence's options (`CadenceRef.options`). */
+		cadenceOptions: jsonb("cadence_options").$type<Record<
+			string,
+			unknown
+		> | null>(),
+		/** What the settings call it (`I18n`). */
+		label: jsonb("label").$type<unknown>(),
+		/** `ConditionDecl` over the session's published values. */
+		when: jsonb("when").$type<Record<string, unknown> | null>(),
+		/** The group's *Allow stacking*. */
+		allowStacking: boolean("allow_stacking"),
+		/** The group's run limit: `{ idleTimeoutMinutes?, maxRunsInRow? }`. */
+		caps: jsonb("caps").$type<{
+			idleTimeoutMinutes?: number
+			maxRunsInRow?: number
+		} | null>(),
+		/** How its routines run: `sequential` or `parallel`. */
+		run: text("run"),
+		/**
+		 * Where the row came from: `genre`, `preset`, `package:<plugin id>`,
+		 * `pub`, `admin`, `upgrade`, `owner`, `routine-state`. A projection
+		 * re-syncs only the rows of its own origin.
+		 */
+		origin: text("origin").notNull(),
+		/** The session row's cadence state — one counter per (session, routine group). */
+		state: jsonb("state").$type<Record<string, unknown> | null>(),
+		createdAt: timestamp("created_at").notNull().defaultNow(),
+		updatedAt: timestamp("updated_at")
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date())
+	},
+	(t) => [
+		unique("routine_groups_scope_key_uq").on(t.scopeKind, t.scopeRef, t.key),
+		index("routine_groups_scope_idx").on(t.scopeKind, t.scopeRef),
+		index("routine_groups_preset_idx").on(t.presetId),
+		index("routine_groups_session_idx").on(t.sessionId),
+		check(
+			"routine_groups_scope_check",
+			sql`${t.scopeKind} IN ('genre', 'preset', 'session')`
+		),
+		check(
+			"routine_groups_run_check",
+			sql`${t.run} IS NULL OR ${t.run} IN ('sequential', 'parallel')`
+		),
+		check(
+			"routine_groups_declaration_check",
+			sql`${t.isChange} OR ${t.cadenceId} IS NOT NULL`
 		)
 	]
 )
@@ -8848,6 +9142,16 @@ export const lorebookEntries = pgTable(
 		typeVersion: integer("type_version").notNull(),
 
 		/**
+		 * 🚧 The **entry lock**: a person switched it on; while true no run (a
+		 * pipeline, a routine, the automatic Apply) writes, deletes or archives
+		 * this row; a person's hand edit, Apply and Take back still do. Not the
+		 * slot lock (`config.lock`, one stat for everyone) and not the setting
+		 * lock. The one reader is `entryLockedAgainstRuns`
+		 * (`shared/lorebooks/runLocks.ts`).
+		 */
+		entryLock: boolean("entry_lock").notNull().default(false),
+
+		/**
 		 * The trigger keywords, as an array.
 		 *
 		 * `text[]` and not the legacy delimited string: `splitKeys()` splits on
@@ -8941,6 +9245,24 @@ export const lorebookEntries = pgTable(
 		 * the manager list without being destroyed.
 		 */
 		archived: boolean("archived").notNull().default(false),
+		/**
+		 * The entry's **Decay**: 0 is a fact (*Decay: Fact*); above 0, up to 1,
+		 * a living entry at that rate (*Decay: Living*). The entry's own, like
+		 * its date: a dated change never carries it, and writers clamp it into
+		 * 0–1 (`clampDecayRate`). Stored and shown; recall does not read it.
+		 * ⚠ Not `recencyDecay`, a ranking parameter of the semantic mechanism.
+		 */
+		decayRate: real("decay_rate").notNull().default(0),
+		/**
+		 * True when the entry is **not common knowledge**: only the cast
+		 * members tied to it (*has been there*, *was told*, *knows*) read it.
+		 * False (unmarked) is common knowledge, every entry's start. The only
+		 * writer is `lorebooks/entryKnowledge.ts`, for the lorebook's owner.
+		 * Not per version and not per line; the edit history does not record it.
+		 */
+		notCommonKnowledge: boolean("not_common_knowledge")
+			.notNull()
+			.default(false),
 		/**
 		 * Who wrote this row — `human`, `summarizer`, `graph-builder`.
 		 *
@@ -9576,6 +9898,8 @@ export const castAmendments = pgTable(
  * Exactly one of `card_id` / `cast_member_id` is set. A profile field named in
  * `follows` reads its parent card version's value, and its own column is
  * ignored; every other field is this version's own value, which may be empty.
+ * A cast version may carry a **Memory**: *Remembers as of* (a line and a story
+ * date) and *Nothing before* (a story date), both empty by default.
  */
 export const characterVersions = pgTable(
 	"character_versions",
@@ -9639,6 +9963,19 @@ export const characterVersions = pgTable(
 		writeOrder: bigint("write_order", { mode: "number" }).notNull(),
 		/** The **retire mark** (§33.2); null = not retired. */
 		retiredOrder: bigint("retired_order", { mode: "number" }),
+		/** The **Remembers as of** line; null = the main line. Meaningful only with a year. The line's delete moves Memories first, so the set-null is a backstop. */
+		remembersAsOfBranchId: integer("remembers_as_of_branch_id").references(
+			() => lorebookBranches.id,
+			{ onDelete: "set null" }
+		),
+		/** The **Remembers as of** date; a null year = no Memory (the character reads as the session does). */
+		remembersAsOfYear: integer("remembers_as_of_year"),
+		remembersAsOfMonth: integer("remembers_as_of_month"),
+		remembersAsOfDay: integer("remembers_as_of_day"),
+		/** The **Nothing before** date; a null year = no bar. */
+		nothingBeforeYear: integer("nothing_before_year"),
+		nothingBeforeMonth: integer("nothing_before_month"),
+		nothingBeforeDay: integer("nothing_before_day"),
 		// ── The profile. Nullable: a followed field holds no own value. ──
 		name: text("name"),
 		nickname: text("nickname"),
@@ -9721,6 +10058,9 @@ export const characterVersions = pgTable(
 		index("character_versions_branch_idx")
 			.on(t.branchId)
 			.where(sql`${t.branchId} IS NOT NULL`),
+		index("character_versions_memory_branch_idx")
+			.on(t.remembersAsOfBranchId)
+			.where(sql`${t.remembersAsOfBranchId} IS NOT NULL`),
 		index("character_versions_parent_idx")
 			.on(t.parentVersionId)
 			.where(sql`${t.parentVersionId} IS NOT NULL`),
@@ -9765,6 +10105,12 @@ export const characterVersions = pgTable(
 		check(
 			"character_versions_date_check",
 			sql`(${t.month} IS NOT NULL OR ${t.day} IS NULL) AND (${t.year} IS NOT NULL OR ${t.month} IS NULL)`
+		),
+		// A card version carries no Memory; the line rides only with a year;
+		// each Memory date obeys the date-part rule.
+		check(
+			"character_versions_memory_check",
+			sql`(${t.cardId} IS NULL OR (${t.remembersAsOfYear} IS NULL AND ${t.remembersAsOfBranchId} IS NULL AND ${t.nothingBeforeYear} IS NULL)) AND (${t.remembersAsOfBranchId} IS NULL OR ${t.remembersAsOfYear} IS NOT NULL) AND (${t.remembersAsOfMonth} IS NOT NULL OR ${t.remembersAsOfDay} IS NULL) AND (${t.remembersAsOfYear} IS NOT NULL OR ${t.remembersAsOfMonth} IS NULL) AND (${t.nothingBeforeMonth} IS NOT NULL OR ${t.nothingBeforeDay} IS NULL) AND (${t.nothingBeforeYear} IS NOT NULL OR ${t.nothingBeforeMonth} IS NULL)`
 		)
 	]
 )
@@ -10833,7 +11179,7 @@ export const loreImprints = pgTable(
 		lorebookId: integer("lorebook_id")
 			.notNull()
 			.references(() => lorebooks.id, { onDelete: "cascade" }),
-		/** `entry` · `relationship` · `member` · `overlay` (the notes' rule-fed overlay, by the notes' id) · 🚧 `annex` (a lorebook annex write, M0 SHAPES L9; `field` = owner/key). */
+		/** `entry` · `relationship` · `member` · `overlay` (the notes' rule-fed overlay, by the notes' id) · 🚧 `annex` (a lorebook annex write, M0 SHAPES L9; `field` = owner/key) · 🚧 `version` (an entry version, an `entry_amendments` row; `field` = its wire key). */
 		subjectKind: text("subject_kind").notNull(),
 		subjectId: integer("subject_id").notNull(),
 		/** The column (`title`), a typed field (`fields.standing`), an overlay path; NULL = the row was made. */
@@ -10865,7 +11211,7 @@ export const loreImprints = pgTable(
 			.where(sql`${t.status} = 'kept'`),
 		check(
 			"lore_imprints_subject_kind_check",
-			sql`${t.subjectKind} IN ('entry', 'relationship', 'member', 'overlay', 'annex')`
+			sql`${t.subjectKind} IN ('entry', 'relationship', 'member', 'overlay', 'annex', 'version')`
 		),
 		check(
 			"lore_imprints_origin_check",
@@ -10874,6 +11220,98 @@ export const loreImprints = pgTable(
 		check(
 			"lore_imprints_status_check",
 			sql`${t.status} IN ('standing', 'kept', 'settled')`
+		)
+	]
+)
+
+/**
+ * 🚧 **A redline** (owner, 2026-11-13/14: "keep a change history … that's not
+ * a dated change on the timeline"; "card edit history should be per
+ * version"): one edit kept with what each changed key held before and after,
+ * when, and who. The UI calls the list **Edit history**. Written only by
+ * `recordRedline` (`server/lorebooks/redlines.ts`), on the transaction of the
+ * write it records; a subject keeps its newest 50, never evicting the newest
+ * a person wrote. Four subjects, exactly one key set (CHECK):
+ *
+ * - an **entry** (`entry_id`, cascade): its name, content, keys or typed
+ *   fields, or a dated change's fields (`amendment_id`, cascade; NULL is the
+ *   entry itself). The lorebook's; its owner clears it.
+ * - a **card version** (`character_version_id`, cascade): its profile fields.
+ *   The card owner's; the card owner clears it.
+ * - a **cast version** (`character_version_id`, cascade): its profile fields.
+ *   The lorebook's; the lorebook's owner clears it.
+ * - a **scene** (`scene_id`, cascade): its cast — the participant and
+ *   mentioned lists, by member id. The lorebook's; its owner clears it.
+ *
+ * ⚠ The `lore_` prefix is provisional: a card version's rows are not lore.
+ * Never keyed by a lorebook: Apply and Take back move an entry between
+ * books. `session_id`,
+ * `message_id` and `user_id` are plain ints with no key, so deleting a
+ * session or a person never erases the lorebook's history; `shown_as` is the
+ * routine's or pipeline's shown name as it read when the row was written.
+ *
+ * `changes` is `{ [wire key]: { before, after } }`, each wrapped `{ v }`,
+ * NULL where the key was absent.
+ *
+ * ⚠ Not a **lore imprint** (a session's per-turn undo record, which goes with
+ * its session), not an **amendment** (a dated change on the timeline), not
+ * the **admin logbook**. It belongs to the lorebook and never travels: not
+ * copied, not exported, cleared by Share as a lorebook.
+ */
+export const loreRedlines = pgTable(
+	"lore_redlines",
+	{
+		id: integer("id").primaryKey().generatedByDefaultAsIdentity(),
+		/** The entry edited; NULL when the subject is a character version. */
+		entryId: integer("entry_id").references(() => lorebookEntries.id, {
+			onDelete: "cascade"
+		}),
+		/** The card version or cast version edited; NULL when the subject is an entry. */
+		characterVersionId: integer("character_version_id").references(
+			() => characterVersions.id,
+			{ onDelete: "cascade" }
+		),
+		/** The scene whose cast was edited; NULL when the subject is not a scene. */
+		sceneId: integer("scene_id").references(() => scenes.id, { onDelete: "cascade" }),
+		/** The dated change this edit changed; NULL = the entry itself. Only with `entry_id`. */
+		amendmentId: integer("amendment_id").references(() => entryAmendments.id, {
+			onDelete: "cascade"
+		}),
+		changes: jsonb("changes")
+			.$type<Record<string, { before: { v: unknown } | null; after: { v: unknown } | null }>>()
+			.notNull(),
+		/** `save` · `routine` · `apply` · `revert` · `take-back` · `restore` · `scene-compiler`. */
+		cause: text("cause").notNull(),
+		/** The person who made it — plain, no key. NULL: a run, or an Apply made by itself. */
+		userId: integer("user_id"),
+		/** The session a run or an Apply came from — plain, no key. */
+		sessionId: integer("session_id"),
+		/** The turn's message, when a turn caused it — plain, no key. */
+		messageId: integer("message_id"),
+		/** The run that wrote it, so taking the turn back takes this row with it. Never shown. */
+		runId: text("run_id"),
+		/** The routine's or pipeline's shown name as it read when written. */
+		shownAs: text("shown_as"),
+		createdAt: timestamp("created_at").notNull().defaultNow()
+	},
+	(t) => [
+		index("lore_redlines_entry_idx").on(t.entryId, t.id),
+		index("lore_redlines_amendment_idx")
+			.on(t.amendmentId)
+			.where(sql`${t.amendmentId} IS NOT NULL`),
+		index("lore_redlines_character_version_idx")
+			.on(t.characterVersionId, t.id)
+			.where(sql`${t.characterVersionId} IS NOT NULL`),
+		index("lore_redlines_scene_idx")
+			.on(t.sceneId, t.id)
+			.where(sql`${t.sceneId} IS NOT NULL`),
+		check(
+			"lore_redlines_subject_check",
+			sql`num_nonnulls(${t.entryId}, ${t.characterVersionId}, ${t.sceneId}) = 1 AND (${t.amendmentId} IS NULL OR ${t.entryId} IS NOT NULL)`
+		),
+		check(
+			"lore_redlines_cause_check",
+			sql`${t.cause} IN ('save', 'routine', 'apply', 'revert', 'take-back', 'restore', 'scene-compiler')`
 		)
 	]
 )
@@ -11833,3 +12271,23 @@ export const voicebankVoicesRelations = relations(
 		})
 	})
 )
+
+/**
+ * 🚧 An admin's override of how many model requests one host takes at once —
+ * its LLM lane width (perf-I, owner ruling ★P2-b, 2026-11-13). One row per
+ * host, keyed by the URL origin `scheme://host[:port]` an LLM lane is keyed by
+ * (`llmLaneHostOf`); no row means the derived default (1 for a local or managed
+ * host, 4 for a known cloud host). Owned, with every write, by
+ * `server/connections/llmLaneWidths.ts`. Governs requests in flight per host,
+ * never model residency or loading order.
+ */
+export const llmLaneWidths = pgTable("llm_lane_widths", {
+	laneKey: text("lane_key").primaryKey(),
+	width: integer("width").notNull(),
+	createdAt: timestamp("created_at", { withTimezone: true })
+		.notNull()
+		.defaultNow(),
+	updatedAt: timestamp("updated_at", { withTimezone: true })
+		.notNull()
+		.defaultNow()
+})

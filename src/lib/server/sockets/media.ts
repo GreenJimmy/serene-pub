@@ -20,8 +20,9 @@
  * only make the panel polite about a rule it cannot enforce.
  */
 import { isMediaPartType } from "@serene-pub/sdk"
+import { providedCardProblem } from "$lib/server/plugins/providedMarks"
 import { db } from "$lib/server/db"
-import { and, eq, desc, asc, inArray, sql } from "drizzle-orm"
+import { and, eq, desc, asc, inArray, isNotNull, sql } from "drizzle-orm"
 import * as schema from "$lib/server/db/schema"
 import type { Handler } from "$lib/shared/events"
 import {
@@ -336,8 +337,13 @@ async function buildMediaList(
 					: String(row.createdAt),
 			// Summed from the rows already loaded rather than through
 			// `storedBytesByFile`, which would be a second pass over the
-			// same data and could disagree with the list beside it.
-			storedBytes: variants.reduce((sum, v) => sum + v.bytes, 0),
+			// same data and could disagree with the list beside it. A same-as
+			// variant owns no bytes (its path is null), so it is skipped here
+			// exactly as `storedBytesByFile` skips it.
+			storedBytes: variants.reduce(
+				(sum, v) => (v.sameAsVariantId === null ? sum + v.bytes : sum),
+				0
+			),
 			// Field by field, never a spread: `path` lives on this row and
 			// nowhere else, so spreading one is the only way a payload
 			// could still leak the data-dir layout.
@@ -521,6 +527,50 @@ export const mediaRegenerateThumbnail: Handler<
 	}
 }
 
+/**
+ * The refusal when the file is a provided card's art (a card's own file: face,
+ * gallery, sprites) or a live provided lorebook member's art (its face, gallery
+ * picture or sprite); else null. A person's own art is never refused.
+ */
+async function providedArtProblem(row: FileRow): Promise<string | null> {
+	if (row.characterId != null) {
+		const problem = await providedCardProblem(db, { characterId: row.characterId })
+		if (problem) return problem
+	}
+	if (row.lorebookId == null) return null
+	const members = new Set<number>()
+	for (const r of await db
+		.select({ id: schema.characterVersions.castMemberId })
+		.from(schema.characterVersions)
+		.where(
+			and(
+				isNotNull(schema.characterVersions.castMemberId),
+				eq(schema.characterVersions.faceMediaId, row.id),
+				sql`NOT ('faceMediaId' = ANY(${schema.characterVersions.follows}))`
+			)
+		))
+		if (r.id != null) members.add(r.id)
+	for (const r of await db
+		.select({ id: schema.castMemberFiles.castMemberId })
+		.from(schema.castMemberFiles)
+		.where(eq(schema.castMemberFiles.fileId, row.id)))
+		members.add(r.id)
+	for (const r of await db
+		.select({ id: schema.spriteSets.castMemberId })
+		.from(schema.sprites)
+		.innerJoin(
+			schema.spriteSets,
+			eq(schema.spriteSets.id, schema.sprites.spriteSetId)
+		)
+		.where(eq(schema.sprites.fileId, row.id)))
+		if (r.id != null) members.add(r.id)
+	for (const castMemberId of members) {
+		const problem = await providedCardProblem(db, { castMemberId })
+		if (problem) return problem
+	}
+	return null
+}
+
 export const mediaSetFrame: Handler<
 	Sockets.Media.SetFrame.Params,
 	Sockets.Media.SetFrame.Response
@@ -530,6 +580,8 @@ export const mediaSetFrame: Handler<
 		const userId = socket.user!.id
 		const row = await getMedia(db, params.mediaId)
 		if (!row || row.userId !== userId) throw new Error("Image not found.")
+		const providedProblem = await providedArtProblem(row)
+		if (providedProblem) throw new Error(providedProblem)
 
 		const frame = params.frame ?? null
 		// Refused, never clamped. A frame that does not fit means the caller
@@ -595,6 +647,8 @@ export const mediaSetVisibility: Handler<
 		const userId = socket.user!.id
 		const row = await getMedia(db, params.mediaId)
 		if (!row || row.userId !== userId) throw new Error("Image not found.")
+		const providedProblem = await providedArtProblem(row)
+		if (providedProblem) throw new Error(providedProblem)
 		if (
 			params.visibility !== MediaVisibility.SCOPED &&
 			params.visibility !== MediaVisibility.PRIVATE
@@ -662,6 +716,8 @@ export const mediaDelete: Handler<
 		const userId = socket.user!.id
 		const row = await getMedia(db, params.mediaId)
 		if (!row || row.userId !== userId) throw new Error("Image not found.")
+		const providedProblem = await providedArtProblem(row)
+		if (providedProblem) throw new Error(providedProblem)
 
 		// Re-counted here rather than trusted from the client: the panel's
 		// number is as old as its last `media:list`, and a session generating
@@ -931,7 +987,8 @@ export const mediaSetCachePolicy: Handler<
 
 /**
  * Who may see or clear spoken audio: no session = the whole pub, admin only;
- * a session = its owner or an admin. Returns the scope filter.
+ * a session = its owner alone (an administrator is a guest in another
+ * person's session). Returns the scope filter.
  */
 async function spokenScope(
 	socket: { user?: { id: number; isAdmin?: boolean } | null },
@@ -948,7 +1005,7 @@ async function spokenScope(
 		.select({ userId: schema.sessions.userId })
 		.from(schema.sessions)
 		.where(eq(schema.sessions.id, sessionId))
-	if (!session || (session.userId !== user.id && !user.isAdmin))
+	if (!session || (session.userId !== user.id))
 		throw new Error("Session not found.")
 	return { sessionId, filter: inSession(sessionId) }
 }

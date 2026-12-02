@@ -24,11 +24,11 @@ vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 })
 let testDb: TestDb
 let dataDir: string
 
-vi.mock("$lib/server/db", async (importOriginal) => {
-	const actual = await importOriginal<typeof import("$lib/server/db")>()
-	const { createTestDb } = await import("$lib/server/utils/testDb")
-	const db = await createTestDb()
-	return { ...actual, db }
+vi.mock("$lib/server/db", async () => {
+	const { createTestDb, testDbModule } = await import(
+		"$lib/server/utils/testDb"
+	)
+	return testDbModule(await createTestDb())
 })
 
 beforeAll(async () => {
@@ -204,7 +204,7 @@ describe("characterRowsPage: who may see what", () => {
 				}
 			})
 			.where(eq(schema.characters.id, copy.id))
-		// A guest's view of a session's notes.
+		// A guest's view of a session's notes: none (G2).
 		const { session, notes } = await mkSession(other.id)
 		await mkMember(notes.id, { name: `${p} story note` })
 		await testDb
@@ -240,9 +240,14 @@ describe("characterRowsPage: who may see what", () => {
 		})
 
 		const withStories = await page(me.id, p, { inMyStories: true })
-		expect(withStories.rows.map((r) => r.shownName)).toContain(
+		// A guest has no access to the session's notes (G2): even in "my stories" they are not there.
+		expect(withStories.rows.map((r) => r.shownName)).not.toContain(
 			`${p} story note`
 		)
+		// The session's owner reads them there.
+		expect(
+			(await page(other.id, p, { inMyStories: true })).rows.map((r) => r.shownName)
+		).toContain(`${p} story note`)
 
 		// An administrator sees no one else's private book.
 		const adminSees = (await page(admin.id, p)).rows.map((r) => r.shownName)
@@ -282,6 +287,7 @@ describe("characterRowsPage: one row per character", () => {
 		})
 		expect(by(`${p} Both`).reach).toEqual({
 			lorebookCount: 2,
+			notesCount: 0,
 			lorebook: null
 		})
 		expect(by(`${p} Single`).reach.lorebookCount).toBe(1)
@@ -293,6 +299,7 @@ describe("characterRowsPage: one row per character", () => {
 		})
 		expect(by(`${p} Unused`).reach).toEqual({
 			lorebookCount: 0,
+			notesCount: 0,
 			lorebook: null
 		})
 		expect(by(`${p} Unused`).hasOwnWords).toBe(false)
@@ -350,10 +357,69 @@ describe("characterRowsPage: one row per character", () => {
 		expect(keys(r).sort()).toEqual(
 			[`card:${live.id}`, `member:${m.id}`].sort()
 		)
-		// The overlay member still counts toward the card row's reach.
-		expect(
-			r.rows.find((x) => x.cardId === live.id)!.reach.lorebookCount
-		).toBe(2)
+		// The overlay member in notes is notes, not a lorebook, on the card row.
+		const reach = r.rows.find((x) => x.cardId === live.id)!.reach
+		expect(reach.lorebookCount).toBe(1)
+		expect(reach.notesCount).toBe(1)
+	})
+
+	test("a card row counts real lorebooks only and names notes apart", async () => {
+		const p = uniq("rn")
+		const me = await mkUser()
+		const mixed = await mkCard(me.id, `${p} Mixed`)
+		const oneNotes = await mkCard(me.id, `${p} OneNotes`)
+		const twoNotes = await mkCard(me.id, `${p} TwoNotes`)
+		const real = await mkBook(me.id, { name: `${p} real` })
+		const a = await mkSession(me.id, `${p} A`)
+		const b = await mkSession(me.id, `${p} B`)
+		await mkMember(real.id, { cardId: mixed.id, name: `${p} Mixed` })
+		await mkMember(a.notes.id, { cardId: mixed.id, name: `${p} Mixed` })
+		await mkMember(a.notes.id, {
+			cardId: oneNotes.id,
+			name: `${p} OneNotes`
+		})
+		await mkMember(a.notes.id, {
+			cardId: twoNotes.id,
+			name: `${p} TwoNotes`
+		})
+		await mkMember(b.notes.id, {
+			cardId: twoNotes.id,
+			name: `${p} TwoNotes`
+		})
+
+		// A session renamed after the notes were made: the reach names it now.
+		await testDb
+			.update(schema.sessions)
+			.set({ name: `${p} A renamed` })
+			.where(eq(schema.sessions.id, a.session.id))
+
+		const r = await page(me.id, p)
+		const by = (name: string) => r.rows.find((x) => x.shownName === name)!
+		expect(by(`${p} Mixed`).reach).toEqual({
+			lorebookCount: 1,
+			notesCount: 1,
+			lorebook: {
+				id: real.id,
+				name: `${p} real`,
+				sessionId: null,
+				sessionName: null
+			}
+		})
+		expect(by(`${p} OneNotes`).reach).toEqual({
+			lorebookCount: 0,
+			notesCount: 1,
+			lorebook: {
+				id: a.notes.id,
+				name: `${p} A notes`,
+				sessionId: a.session.id,
+				sessionName: `${p} A renamed`
+			}
+		})
+		expect(by(`${p} TwoNotes`).reach).toEqual({
+			lorebookCount: 0,
+			notesCount: 2,
+			lorebook: null
+		})
 	})
 })
 
@@ -458,6 +524,29 @@ describe("characterRowsPage: filters", () => {
 			(await page(me.id, p, { sessionId: strangerSession.session.id }))
 				.rows
 		).toEqual([])
+	})
+
+	test("a guest filtering by a session they are in gets no notes member, and still the readable attached book's member (G2)", async () => {
+		const p = uniq("gs")
+		const owner = await mkUser()
+		const guest = await mkUser()
+		const { session, notes } = await mkSession(owner.id)
+		await mkMember(notes.id, { name: `${p} Note` })
+		const attached = await mkBook(owner.id)
+		const att = await mkMember(attached.id, { name: `${p} Attached` })
+		await testDb
+			.update(schema.sessions)
+			.set({ lorebookId: attached.id })
+			.where(eq(schema.sessions.id, session.id))
+		await testDb.insert(schema.sessionGuests).values({ sessionId: session.id, userId: guest.id })
+		// Not shared with the guest: the attached book's member is not theirs to read either.
+		expect((await page(guest.id, p, { sessionId: session.id })).rows).toEqual([])
+		await testDb.insert(schema.lorebookShares).values({ lorebookId: attached.id, userId: guest.id })
+		const seen = await page(guest.id, p, { sessionId: session.id })
+		expect(keys(seen)).toEqual([`member:${att.id}`])
+		expect(JSON.stringify(seen)).not.toContain(`${p} Note`)
+		// The owner twin: both.
+		expect(keys(await page(owner.id, p, { sessionId: session.id })).length).toBe(2)
 	})
 
 	test("follows: card and own", async () => {
@@ -683,5 +772,76 @@ describe("characterRowsPage: flags belong to the card's owner", () => {
 			face: { uuid: file!.uuid, rev: file!.rev, frame: null }
 		})
 		expect(r.rows[0]!.summary).toContain("quiet ferryman")
+	})
+})
+
+describe("characterRowsPage: a provided card's row carries readOnly", () => {
+	test("a provided card, a provided lorebook's card-less member, and an ordinary card", async () => {
+		const p = uniq("ro")
+		const pluginId = `acme/${p}`
+		await testDb.insert(schema.plugins).values({
+			pluginId,
+			name: "Acme Cards",
+			version: "0.1.0",
+			bundleSource: "",
+			bundleHash: "x",
+			enabled: true,
+			manifest: {},
+			adminDenied: []
+		} as any)
+		const me = await mkUser()
+		const cardUuid = crypto.randomUUID()
+		const provided = await mkCard(me.id, `${p} Provided`, {
+			uuid: cardUuid,
+			extensions: {
+				serenepub: {
+					provided: {
+						plugin: pluginId,
+						slug: `${pluginId}:card`,
+						version: "1.0.0",
+						uuid: cardUuid
+					}
+				}
+			}
+		} as any)
+		const ordinary = await mkCard(me.id, `${p} Ordinary`)
+		const bookUuid = crypto.randomUUID()
+		const providedBook = await mkBook(me.id, {
+			uuid: bookUuid,
+			extraJson: {
+				provided: {
+					plugin: pluginId,
+					slug: `${pluginId}:book`,
+					version: "1.0.0",
+					sha256: "x",
+					uuid: bookUuid,
+					entries: {}
+				}
+			}
+		} as any)
+		const providedMember = await mkMember(providedBook.id, {
+			name: `${p} Verity`
+		})
+		const carrierMember = await mkMember(providedBook.id, {
+			cardId: provided.id,
+			name: `${p} Carried`
+		})
+		const ownBook = await mkBook(me.id)
+		const ownMember = await mkMember(ownBook.id, { name: `${p} Mine` })
+
+		const sentence =
+			"This character comes with Acme Cards: make your own copy to change it."
+		const rows = (await page(me.id, p)).rows
+		const byKey = new Map(rows.map((r) => [r.rowKey, r]))
+		// A provided card is a hidden carrier: it is never a card row, only its member's row.
+		expect(byKey.has(`card:${provided.id}`)).toBe(false)
+		expect(byKey.get(`member:${carrierMember.id}`)!.readOnly).toEqual({
+			reason: sentence
+		})
+		expect(byKey.get(`member:${providedMember.id}`)!.readOnly).toEqual({
+			reason: sentence
+		})
+		expect(byKey.get(`card:${ordinary.id}`)!.readOnly).toBeUndefined()
+		expect("readOnly" in byKey.get(`member:${ownMember.id}`)!).toBe(false)
 	})
 })
